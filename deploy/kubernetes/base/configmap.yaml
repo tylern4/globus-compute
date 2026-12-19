@@ -1,0 +1,48 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: globus-compute-endpoint
+  labels:
+    app.kubernetes.io/name: globus-compute-endpoint
+    app.kubernetes.io/component: manager
+data:
+  config.yaml: |
+    display_name: Kubernetes users
+    endpoint_manager: kubernetes
+    email: admin@example.org
+    identity_mapping_config_path: /home/compute/.globus_compute/example/identity_mapping_config.json
+    kubernetes:
+      # Keep this equal to the dedicated manager namespace.
+      namespace: replace-namespace
+      # Pin an immutable image digest before production use.
+      image: globus/compute-endpoint:REPLACE_TAG
+      resources:
+        cpu_request: 250m
+        cpu_limit: "1"
+        memory_request: 512Mi
+        memory_limit: 1Gi
+  identity_mapping_config.json: |
+    {
+      "version": 1,
+      "mappings": [
+        {
+          "globus_identity": "11111111-1111-1111-1111-111111111111",
+          "poduser": {
+            "uid": 12345,
+            "gid": 12345,
+            "supplemental_groups": []
+          }
+        }
+      ]
+    }
+  user_config_template.yaml.j2: |
+    idle_heartbeats_soft: 10
+    idle_heartbeats_hard: 5760
+    engine:
+      type: GlobusComputeEngine
+      max_workers_per_node: 1
+      provider:
+        type: LocalProvider
+        min_blocks: 0
+        max_blocks: 1
+        init_blocks: 1

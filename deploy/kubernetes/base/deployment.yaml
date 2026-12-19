@@ -1,0 +1,79 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: globus-compute-endpoint
+  labels:
+    app.kubernetes.io/name: globus-compute-endpoint
+    app.kubernetes.io/component: manager
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: globus-compute-endpoint
+      app.kubernetes.io/component: manager
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: globus-compute-endpoint
+        app.kubernetes.io/component: manager
+    spec:
+      serviceAccountName: globus-compute-endpoint
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 60
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: manager
+          # Pin this separately from the user endpoint image in config.yaml.
+          image: globus/compute-endpoint:REPLACE_TAG
+          imagePullPolicy: IfNotPresent
+          args: ["start", "example", "--log-to-console"]
+          env:
+            - name: GLOBUS_COMPUTE_CLIENT_ID
+              valueFrom:
+                secretKeyRef:
+                  name: globus-compute-client
+                  key: client-id
+            - name: GLOBUS_COMPUTE_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: globus-compute-client
+                  key: client-secret
+          resources:
+            requests:
+              cpu: 250m
+              memory: 256Mi
+            limits:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: []
+          volumeMounts:
+            - name: home
+              mountPath: /home/compute
+            - name: config
+              mountPath: /home/compute/.globus_compute/example
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: home
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: globus-compute-endpoint
+        - name: tmp
+          emptyDir: {}

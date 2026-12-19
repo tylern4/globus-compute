@@ -6,6 +6,9 @@ import typing as t
 import uuid
 from dataclasses import dataclass
 
+from kubernetes import client as k8s_client
+from kubernetes import config as k8s_config
+
 from .bootstrap import SECRET_MOUNT_PATH
 from .config import KubernetesSettings
 from .pod import (
@@ -133,15 +136,6 @@ class KubernetesPodController:
         if core_api is not None:
             self._core_api = core_api
             return
-
-        try:
-            from kubernetes import client as k8s_client
-            from kubernetes import config as k8s_config
-        except ImportError as e:
-            raise KubernetesUnavailable(
-                "The optional 'kubernetes' package is required for the Kubernetes"
-                " endpoint manager.  Install the 'kubernetes' extra."
-            ) from e
 
         try:
             if self.settings.kubeconfig_path:

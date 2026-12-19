@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import copy
 import json
-import sys
 import uuid
 from collections import defaultdict
 
@@ -28,7 +27,6 @@ from globus_compute_endpoint.endpoint.kubernetes_backend.records import (
     KubernetesOwnershipError,
     KubernetesResourceConflict,
     KubernetesStartRequest,
-    KubernetesUnavailable,
     PodState,
     ResourceKey,
 )
@@ -1057,19 +1055,3 @@ def test_api_errors_are_wrapped_without_leaking_response_body(
     assert "create Secret" in text
     assert "HTTP 500" in text
     assert type(exc_info.value).__name__ == "KubernetesAPIError"
-
-
-def test_init_reports_missing_kubernetes_dependency(settings, monkeypatch):
-    import builtins
-
-    real_import = builtins.__import__
-
-    def fake_import(name, *args, **kwargs):
-        if name == "kubernetes" or name.startswith("kubernetes."):
-            raise ImportError("no kubernetes")
-        return real_import(name, *args, **kwargs)
-
-    monkeypatch.setattr(builtins, "__import__", fake_import)
-    monkeypatch.delitem(sys.modules, "kubernetes", raising=False)
-    with pytest.raises(KubernetesUnavailable, match="optional 'kubernetes'"):
-        KubernetesPodController(settings, str(uuid.UUID(int=1)))

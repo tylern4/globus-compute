@@ -34,7 +34,6 @@ from globus_compute_endpoint.endpoint.config import (
 )
 from globus_compute_endpoint.endpoint.config.utils import (
     get_config,
-    get_endpoint_manager,
     load_config_yaml,
     load_user_config_schema,
     load_user_config_template,
@@ -803,31 +802,15 @@ class _SendMessageOnErrorExit(contextlib.AbstractContextManager):
                     print(msg, file=out)
 
 
-def _get_core_endpoint_class(ep_config: CoreEndpointConfig):
-    if get_endpoint_manager(ep_config) == "posix":
-        return CoreEndpoint
-
-    try:
-        kubernetes_endpoint = importlib.import_module(
-            "globus_compute_endpoint.endpoint.kubernetes_endpoint"
-        )
-        return kubernetes_endpoint.KubernetesEndpoint
-    except ImportError as err:
-        raise ClickException(
-            "Unable to load Kubernetes endpoint support. Install the optional "
-            "dependencies with `pip install 'globus-compute-endpoint[kubernetes]'`."
-        ) from err
-
-
 def _do_register_endpoint(
     ep_dir: pathlib.Path,
     ep_config: CoreEndpointConfig,
     ep_uuid: str | None,
-    endpoint_class=None,
+    endpoint_class=CoreEndpoint,
+    multi_user: bool | None = None,
 ) -> dict:
-    if endpoint_class is None:
-        endpoint_class = _get_core_endpoint_class(ep_config)
-    multi_user = get_endpoint_manager(ep_config) == "kubernetes" or is_privileged()
+    if multi_user is None:
+        multi_user = is_privileged()
     gcc = Client(
         local_compute_services=ep_config.local_compute_services,
         environment=ep_config.environment,
@@ -888,6 +871,9 @@ def _start_core_endpoint(
     ep_dir: pathlib.Path,
     endpoint_uuid: str | None,
 ):
+    if not _has_multi_user:
+        raise ClickException("multi-user endpoints are not supported on this system")
+
     os.umask(0o077)
     state = CommandState.ensure()
     if ep_dir.is_dir():
@@ -930,30 +916,37 @@ def _start_core_endpoint(
         pid_stale_after_s = ep_config.heartbeat_period * 3
         _pidfile_check(pid_path, pid_stale_after_s)
 
+        endpoint_class = CoreEndpoint
+        if getattr(ep_config, "endpoint_manager", "posix") == "kubernetes":
+            try:
+                kubernetes_endpoint = importlib.import_module(
+                    "globus_compute_endpoint.endpoint.kubernetes_endpoint"
+                )
+            except ImportError as err:
+                raise ClickException(
+                    "Unable to load Kubernetes endpoint support. Install the optional "
+                    "dependencies with `pip install "
+                    "'globus-compute-endpoint[kubernetes]'`."
+                ) from err
+            endpoint_class = kubernetes_endpoint.KubernetesEndpoint
+            multi_user = True
+        else:
+            multi_user = is_privileged()
+
         if not isinstance(ep_config, CoreEndpointConfig):
             raise ClickException(
                 f"Configuration for endpoint {ep_dir.name} contains an `engine` field;"
                 " endpoint will not start. (Hint: move the `engine` block to"
                 " `user_config_template.yaml.j2`)"
             )
-
-        endpoint_manager = get_endpoint_manager(ep_config)
-        if endpoint_manager == "posix" and not _has_multi_user:
+        elif not ep_config.email and multi_user:
             raise ClickException(
-                "multi-user endpoints are not supported on this system"
-            )
-
-        if not ep_config.email and (
-            endpoint_manager == "kubernetes" or is_privileged()
-        ):
-            raise ClickException(
-                "Multi-user endpoints require a contact email"
+                f"Multi-user endpoints require a contact email"
                 " address.  (Hint: add an `email` field to config.yaml)"
             )
 
-        endpoint_class = _get_core_endpoint_class(ep_config)
         reg_info = _do_register_endpoint(
-            ep_dir, ep_config, endpoint_uuid, endpoint_class
+            ep_dir, ep_config, endpoint_uuid, endpoint_class, multi_user
         )
         error_exit_ctx.reg_info = reg_info
 

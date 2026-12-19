@@ -375,27 +375,40 @@ def test_start_endpoint_existing_ep(
     mock_cep.start.assert_called_once()
 
 
-def test_default_endpoint_class_does_not_import_kubernetes(mocker):
+def test_default_endpoint_class_does_not_import_kubernetes(
+    mocker, mock_command_ensure, mock_cep, make_core_endpoint_dir, mock_client
+):
+    ep_dir = make_core_endpoint_dir()
+    config = CoreEndpointConfig()
+    mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
+    mocker.patch(f"{_MOCK_BASE}is_privileged", return_value=False)
     import_module = mocker.patch(f"{_MOCK_BASE}importlib.import_module")
 
-    endpoint_class = cli._get_core_endpoint_class(CoreEndpointConfig())
+    cli._start_core_endpoint(ep_dir=ep_dir, endpoint_uuid=None)
 
-    assert endpoint_class is cli.CoreEndpoint
+    mock_cep.start.assert_called_once()
     import_module.assert_not_called()
 
 
-def test_kubernetes_endpoint_import_failure_has_install_hint(mocker):
-    config = CoreEndpointConfig()
+def test_kubernetes_endpoint_import_failure_has_install_hint(
+    mocker, mock_command_ensure, make_core_endpoint_dir, mock_client
+):
+    ep_dir = make_core_endpoint_dir()
+    config = CoreEndpointConfig(email="admin@example.com")
     config.endpoint_manager = "kubernetes"
+    mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
     mocker.patch(
         f"{_MOCK_BASE}importlib.import_module",
         side_effect=ModuleNotFoundError("No module named 'kubernetes'"),
     )
 
     with pytest.raises(ClickException) as exc_info:
-        cli._get_core_endpoint_class(config)
+        cli._start_core_endpoint(ep_dir=ep_dir, endpoint_uuid=None)
 
     assert "globus-compute-endpoint[kubernetes]" in str(exc_info.value)
+    mock_client.register_endpoint.assert_not_called()
 
 
 def test_posix_start_requires_multi_user_support(
@@ -413,7 +426,7 @@ def test_posix_start_requires_multi_user_support(
     mock_client.register_endpoint.assert_not_called()
 
 
-def test_kubernetes_start_skips_posix_guard_and_uses_backend(
+def test_kubernetes_start_uses_backend(
     mocker,
     mock_command_ensure,
     make_core_endpoint_dir,
@@ -424,7 +437,7 @@ def test_kubernetes_start_skips_posix_guard_and_uses_backend(
     config = CoreEndpointConfig(email="admin@example.com")
     config.endpoint_manager = "kubernetes"
     mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
-    mocker.patch(f"{_MOCK_BASE}_has_multi_user", False)
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
     kubernetes_endpoint = mocker.Mock()
     kubernetes_endpoint.return_value = kubernetes_endpoint
     import_module = mocker.patch(
@@ -885,7 +898,7 @@ def test__do_register_endpoint_sends_data_during_registration(
     assert k["metadata"]["endpoint_config"] == mock_conf.source_content
 
 
-def test__do_register_endpoint_kubernetes_is_multi_user_without_privileges(
+def test__do_register_endpoint_multi_user_kwarg_without_privileges(
     mocker, make_core_endpoint_dir, mock_client, ep_uuid
 ):
     conf_dir = make_core_endpoint_dir()
@@ -893,7 +906,7 @@ def test__do_register_endpoint_kubernetes_is_multi_user_without_privileges(
     config.endpoint_manager = "kubernetes"
     mocker.patch(f"{_MOCK_BASE}is_privileged", return_value=False)
 
-    cli._do_register_endpoint(conf_dir, config, ep_uuid)
+    cli._do_register_endpoint(conf_dir, config, ep_uuid, multi_user=True)
 
     _, kwargs = mock_client.register_endpoint.call_args
     assert kwargs["multi_user"] is True
@@ -1075,7 +1088,7 @@ def test_start_ep_config_missing_email_not_privileged_ok(
 
     with mock.patch(f"{_MOCK_BASE}is_privileged", return_value=False):
         res = run_line(f"start {ep_name}")
-    assert f"require a contact email" not in res.stderr
+    assert "require a contact email" not in res.stderr
 
 
 def test_start_ep_config_missing_email_error_privileged(
@@ -1087,7 +1100,7 @@ def test_start_ep_config_missing_email_error_privileged(
 
     with mock.patch(f"{_MOCK_BASE}is_privileged", return_value=True):
         res = run_line(f"start {ep_name}", assert_exit_code=1)
-    assert f"Multi-user endpoints require a contact email" in res.stderr
+    assert "Multi-user endpoints require a contact email" in res.stderr
 
 
 @pytest.mark.parametrize(

@@ -116,19 +116,6 @@ def _load_config_py(
         raise
 
 
-def _validate_endpoint_manager(endpoint_manager: str) -> str:
-    if endpoint_manager not in ("posix", "kubernetes"):
-        raise ClickException(
-            f"Unsupported endpoint_manager: {endpoint_manager!r}; "
-            "expected 'posix' or 'kubernetes'"
-        )
-    return endpoint_manager
-
-
-def get_endpoint_manager(config: CoreEndpointConfig) -> str:
-    return _validate_endpoint_manager(getattr(config, "endpoint_manager", "posix"))
-
-
 def load_config_yaml(config_str: str) -> UserEndpointConfig | CoreEndpointConfig:
     try:
         config_dict = dict(yaml.safe_load(config_str) or {})
@@ -136,15 +123,9 @@ def load_config_yaml(config_str: str) -> UserEndpointConfig | CoreEndpointConfig
         raise ClickException(f"Invalid config syntax: {str(err)}") from err
 
     engine_dict = config_dict.pop("engine", None)
-    endpoint_manager = "posix"
-    if engine_dict is None:
-        endpoint_manager = _validate_endpoint_manager(
-            config_dict.pop("endpoint_manager", "posix")
-        )
-
-    if engine_dict is not None:
-        ConfigClass = UserEndpointConfig
-    elif endpoint_manager == "kubernetes":
+    ConfigClass = CoreEndpointConfig if engine_dict is None else UserEndpointConfig
+    endpoint_manager = config_dict.pop("endpoint_manager", "posix")
+    if engine_dict is None and endpoint_manager == "kubernetes":
         try:
             kubernetes_config = importlib.import_module(
                 "globus_compute_endpoint.endpoint.kubernetes_backend.config"
@@ -155,8 +136,6 @@ def load_config_yaml(config_str: str) -> UserEndpointConfig | CoreEndpointConfig
                 "Unable to load Kubernetes endpoint support. Install the optional "
                 "dependencies with `pip install 'globus-compute-endpoint[kubernetes]'`."
             ) from err
-    else:
-        ConfigClass = CoreEndpointConfig
 
     try:
         if engine_dict is not None:

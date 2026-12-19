@@ -71,13 +71,6 @@ if t.TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 
-def _local_username() -> str:
-    try:
-        return pwd.getpwuid(os.getuid()).pw_name
-    except KeyError:
-        return f"poduser-{os.getuid()}"
-
-
 class InvalidCommandError(Exception):
     pass
 
@@ -305,7 +298,7 @@ class CoreEndpoint:
             "endpoint_version": __version__,
             "python_version": platform.python_version(),
             "hostname": socket.getfqdn(),
-            "local_user": _local_username(),
+            "local_user": pwd.getpwuid(os.getuid()).pw_name,
             "endpoint_config": config.source_content,
             "user_config_template": user_config_template,
             "user_config_schema": user_config_schema,

@@ -254,17 +254,6 @@ def test_kubernetes_config_import_failure_has_install_hint(mocker):
     assert "globus-compute-endpoint[kubernetes]" in str(exc_info.value)
 
 
-def test_invalid_endpoint_manager_rejected_without_backend_import(mocker):
-    import_module = mocker.patch(
-        "globus_compute_endpoint.endpoint.config.utils.importlib.import_module"
-    )
-
-    with pytest.raises(ClickException, match="Unsupported endpoint_manager"):
-        load_config_yaml("endpoint_manager: unsupported")
-
-    import_module.assert_not_called()
-
-
 def test_load_config_yaml_shutdowns_engine_on_user_config_error(
     mock_build_instance, mock_user_cfg, mock_engine
 ):

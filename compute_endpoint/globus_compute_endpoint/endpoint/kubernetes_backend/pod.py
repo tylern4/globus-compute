@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import typing as t
 
-from .bootstrap import BOOTSTRAP_PATH, SECRET_MOUNT_PATH, build_secret_string_data
+from .bootstrap import SECRET_MOUNT_PATH, build_secret_string_data
 from .config import KubernetesSettings
 from .records import (
-    SECRET_PURPOSE_LABEL,
-    SECRET_PURPOSE_VALUE,
     KubernetesStartRequest,
     ResourceKey,
 )
@@ -30,23 +28,7 @@ def pod_command(ep_name: str) -> list[str]:
         POD_BOOTSTRAP_MODULE,
         "--endpoint-name",
         ep_name,
-        "--bootstrap-file",
-        BOOTSTRAP_PATH,
     ]
-
-
-def managed_labels(key: ResourceKey, settings: KubernetesSettings) -> dict[str, str]:
-    labels = dict(settings.pod_labels)
-    labels.update(key.labels(settings.name_prefix))
-    return labels
-
-
-def managed_annotations(
-    key: ResourceKey, settings: KubernetesSettings
-) -> dict[str, str]:
-    annotations = dict(settings.pod_annotations)
-    annotations.update(key.annotations())
-    return annotations
 
 
 def _resource_requirements(settings: KubernetesSettings) -> dict:
@@ -79,11 +61,9 @@ def build_secret_manifest(
     metadata: dict[str, t.Any] = {
         "name": key.secret_name(settings.name_prefix),
         "namespace": settings.namespace,
-        "labels": managed_labels(key, settings),
-        "annotations": managed_annotations(key, settings),
+        "labels": key.labels(),
+        "annotations": key.annotations(),
     }
-    labels = metadata["labels"]
-    labels[SECRET_PURPOSE_LABEL] = SECRET_PURPOSE_VALUE
 
     return {
         "apiVersion": "v1",
@@ -125,8 +105,8 @@ def build_pod_manifest(
     """
     key = request.key
     poduser = request.identity.poduser
-    labels = managed_labels(key, settings)
-    annotations = managed_annotations(key, settings)
+    labels = key.labels()
+    annotations = key.annotations()
 
     env = pod_environment(key, settings)
 
@@ -221,47 +201,3 @@ def build_pod_manifest(
             ),
         },
     }
-
-
-def _metadata_identity_matches(
-    resource: dict, key: ResourceKey, settings: KubernetesSettings, expected_name: str
-) -> bool:
-    metadata = resource.get("metadata")
-    if metadata is None:
-        return False
-    if metadata.get("name") != expected_name:
-        return False
-    if metadata.get("namespace") != settings.namespace:
-        return False
-    labels = metadata.get("labels") or {}
-    expected = key.labels(settings.name_prefix)
-    for label, value in expected.items():
-        if labels.get(label) != value:
-            return False
-    return True
-
-
-def pod_identity_matches(
-    pod: dict, key: ResourceKey, settings: KubernetesSettings
-) -> bool:
-    """Return True only when an existing Pod carries the exact binding metadata.
-
-    This is intentionally strict and compares every binding component, not just
-    the resource name.  Names are deterministic, so a name collision is a
-    security event, not an invitation to adopt the Pod.
-    """
-    return _metadata_identity_matches(
-        pod, key, settings, key.pod_name(settings.name_prefix)
-    )
-
-
-def secret_identity_matches(
-    secret: dict, key: ResourceKey, settings: KubernetesSettings
-) -> bool:
-    if not _metadata_identity_matches(
-        secret, key, settings, key.secret_name(settings.name_prefix)
-    ):
-        return False
-    metadata = secret["metadata"]
-    labels = metadata.get("labels") or {}
-    return labels.get(SECRET_PURPOSE_LABEL) == SECRET_PURPOSE_VALUE

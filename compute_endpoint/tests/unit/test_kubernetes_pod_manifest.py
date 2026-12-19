@@ -8,7 +8,6 @@ import pytest
 from cryptography.fernet import Fernet
 from globus_compute_endpoint.endpoint.kubernetes_backend.bootstrap import (
     BOOTSTRAP_FILE,
-    BOOTSTRAP_PATH,
     CREDENTIALS_FILE,
     CREDENTIALS_PATH,
     build_bootstrap_payload,
@@ -28,20 +27,10 @@ from globus_compute_endpoint.endpoint.kubernetes_backend.pod import (
     build_pod_manifest,
     build_secret_manifest,
     pod_command,
-    pod_identity_matches,
-    secret_identity_matches,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.records import (
     APP_NAME_LABEL,
     APP_NAME_VALUE,
-    IDENTITY_LABEL,
-    MANAGED_BY_LABEL,
-    MANAGED_BY_VALUE,
-    PARENT_ENDPOINT_LABEL,
-    RESOURCE_KEY_LABEL,
-    SECRET_PURPOSE_LABEL,
-    SECRET_PURPOSE_VALUE,
-    UEP_ID_LABEL,
     KubernetesStartRequest,
     ResourceKey,
 )
@@ -110,8 +99,6 @@ def settings():
             memory_request="128Mi",
             memory_limit="1Gi",
         ),
-        pod_labels={"site": "spin"},
-        pod_annotations={"example.org/owner": "admin"},
     )
 
 
@@ -173,16 +160,7 @@ def test_secret_manifest_is_managed_opaque_secret(start_request, settings):
     metadata = manifest["metadata"]
     assert metadata["name"] == key.secret_name(settings.name_prefix)
     assert metadata["namespace"] == "spin"
-    assert metadata["labels"][MANAGED_BY_LABEL] == MANAGED_BY_VALUE
-    assert metadata["labels"][SECRET_PURPOSE_LABEL] == SECRET_PURPOSE_VALUE
-    assert metadata["labels"][PARENT_ENDPOINT_LABEL] == key.parent_endpoint_id
-    assert metadata["labels"][UEP_ID_LABEL] == key.endpoint_uuid
-    assert metadata["labels"][IDENTITY_LABEL] == key.globus_identity
-    assert metadata["labels"][RESOURCE_KEY_LABEL] == key.digest
-    assert metadata["labels"]["site"] == "spin"
-    assert metadata["annotations"]["example.org/owner"] == "admin"
     assert set(manifest["stringData"]) == {"bootstrap.json", "credentials.enc"}
-    assert secret_identity_matches(manifest, key, settings)
 
 
 def test_pod_manifest_exact_bootstrap_command(start_request, settings):
@@ -195,15 +173,11 @@ def test_pod_manifest_exact_bootstrap_command(start_request, settings):
         "globus_compute_endpoint.endpoint.kubernetes_backend.pod_bootstrap",
         "--endpoint-name",
         "alice-ep",
-        "--bootstrap-file",
-        "/var/run/globus-compute/bootstrap.json",
     ]
     assert container["command"] == pod_command("alice-ep")
-    assert container["command"][-1] == BOOTSTRAP_PATH
     assert " ".join(container["command"]) == (
         "python -m globus_compute_endpoint.endpoint.kubernetes_backend.pod_bootstrap"
         " --endpoint-name alice-ep"
-        " --bootstrap-file /var/run/globus-compute/bootstrap.json"
     )
 
 
@@ -288,11 +262,7 @@ def test_pod_manifest_resources_and_labels(start_request, settings):
     assert metadata["name"] == start_request.key.pod_name(settings.name_prefix)
     assert metadata["namespace"] == settings.namespace
     assert metadata["labels"][APP_NAME_LABEL] == APP_NAME_VALUE
-    assert metadata["labels"][MANAGED_BY_LABEL] == MANAGED_BY_VALUE
-    assert metadata["labels"][RESOURCE_KEY_LABEL] == start_request.key.digest
-    assert metadata["labels"]["site"] == "spin"
     assert metadata["annotations"]["globus-compute.io/endpoint-name"] == "alice-ep"
-    assert pod_identity_matches(pod, start_request.key, settings)
 
 
 def test_pod_manifest_without_image_pull_secrets_omits_field(start_request, settings):
@@ -408,64 +378,6 @@ def test_deterministic_resource_names_and_binding_sensitivity(start_request):
         assert variant.digest != base_digest
         assert variant.pod_name() != key.pod_name()
         assert variant.secret_name() != key.secret_name()
-
-
-def test_resource_key_rejects_invalid_fields(start_request):
-    key = start_request.key
-    with pytest.raises(ValueError):
-        ResourceKey(
-            parent_endpoint_id="nope",
-            globus_identity=key.globus_identity,
-            uid=key.uid,
-            gid=key.gid,
-            endpoint_uuid=key.endpoint_uuid,
-            ep_name=key.ep_name,
-        )
-    with pytest.raises(ValueError):
-        ResourceKey(
-            parent_endpoint_id=key.parent_endpoint_id,
-            globus_identity=key.globus_identity,
-            uid=0,
-            gid=key.gid,
-            endpoint_uuid=key.endpoint_uuid,
-            ep_name=key.ep_name,
-        )
-    with pytest.raises(ValueError):
-        ResourceKey(
-            parent_endpoint_id=key.parent_endpoint_id,
-            globus_identity=key.globus_identity,
-            uid=key.uid,
-            gid=True,
-            endpoint_uuid=key.endpoint_uuid,
-            ep_name=key.ep_name,
-        )
-
-
-def test_identity_label_helpers_reject_tampered_manifests(start_request, settings):
-    pod = build_pod_manifest(start_request, settings)
-    secret = build_secret_manifest(start_request, settings)
-    key = start_request.key
-
-    assert pod_identity_matches(pod, key, settings)
-    assert secret_identity_matches(secret, key, settings)
-
-    pod["metadata"]["labels"][IDENTITY_LABEL] = str(uuid.uuid4())
-    assert not pod_identity_matches(pod, key, settings)
-
-    secret["metadata"]["labels"][SECRET_PURPOSE_LABEL] = "other"
-    assert not secret_identity_matches(secret, key, settings)
-
-    pod = build_pod_manifest(start_request, settings)
-    pod["metadata"]["name"] = "different-pod"
-    assert not pod_identity_matches(pod, key, settings)
-
-    pod = build_pod_manifest(start_request, settings)
-    pod["metadata"]["namespace"] = "other"
-    assert not pod_identity_matches(pod, key, settings)
-
-    secret = build_secret_manifest(start_request, settings)
-    secret["metadata"]["namespace"] = "other"
-    assert not secret_identity_matches(secret, key, settings)
 
 
 def test_request_repr_never_contains_secrets(start_request):

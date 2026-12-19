@@ -4,19 +4,15 @@ import json
 import logging
 import os
 import pathlib
-import platform
-import pwd
 import queue
 import re
 import signal
-import socket
 import sys
 import threading
 import time
 import typing as t
 import uuid
 from concurrent.futures import Future
-from dataclasses import dataclass
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -25,8 +21,8 @@ from cachetools import TTLCache
 from cryptography.fernet import Fernet
 from globus_compute_common.messagepack import pack
 from globus_compute_common.messagepack.message_types import EPStatusReport
-from globus_compute_endpoint import __version__
 from globus_compute_endpoint.endpoint.config.config import MINIMUM_HEARTBEAT
+from globus_compute_endpoint.endpoint.core_endpoint import CoreEndpoint
 from globus_compute_endpoint.endpoint.config.utils import (
     load_user_config_schema,
     load_user_config_template,
@@ -44,14 +40,10 @@ from globus_compute_endpoint.endpoint.kubernetes_backend.identity_mapper import 
     KubernetesMappedIdentity,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.records import (
-    KubernetesOwnershipError,
     KubernetesResourceConflict,
     KubernetesStartIntent,
     KubernetesStartRequest,
-    ManagedEndpointRecord,
     PodEvent,
-    PodStartResult,
-    PodState,
     ResourceKey,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.template import (
@@ -73,7 +65,6 @@ if t.TYPE_CHECKING:
 log = logging.getLogger(__name__)
 
 _DEFAULT_AMQP_PORTS = {"amqp": 5672, "amqps": 5671}
-_REVIVAL_MAX_ATTEMPTS = 30
 
 
 def _url_authority(url: object) -> tuple[str, str, int] | None:
@@ -129,13 +120,6 @@ def send_endpoint_startup_failure_to_amqp(amqp_creds: dict, msg: str | None = No
             )
 
 
-@dataclass
-class _PendingRevival:
-    intent: KubernetesStartIntent
-    deadline: float
-    attempts: int = 0
-
-
 class InvalidCommandError(Exception):
     pass
 
@@ -160,13 +144,9 @@ class KubernetesEndpoint:
         reg_info: dict,
     ):
         log.debug("Kubernetes Endpoint initialization")
-        if not isinstance(config, KubernetesEndpointConfig):
-            raise TypeError("config must be a KubernetesEndpointConfig")
-
         self.conf_dir = conf_dir
         self._config = config
         self._time_to_stop = False
-        self._started = False
 
         if not config.identity_mapping_config_path:
             msg = (
@@ -277,39 +257,20 @@ class KubernetesEndpoint:
         )
         self._heartbeat_publisher = ResultPublisher(cred_fn=lambda: hbq_info)
 
-        self._controller = KubernetesPodController(
-            config.kubernetes, self._endpoint_uuid_str
-        )
-        self._managed: dict[ResourceKey, ManagedEndpointRecord] = {}
-        self._ep_name_keys: dict[str, ResourceKey] = {}
-        # Endpoint names remain bound to a Globus identity for the lifetime of
-        # this parent process so the same name cannot be reused cross-identity.
-        self._ep_name_identities: dict[str, str] = {}
+        self._controller = KubernetesPodController(config.kubernetes)
+        # The request's redacted repr keeps encryption keys out of routine logs.
+        self._managed: dict[ResourceKey, KubernetesStartRequest] = {}
         self._cached_intents: TTLCache[ResourceKey, KubernetesStartIntent] = TTLCache(
             maxsize=32768, ttl=config.mu_child_ep_grace_period_s
         )
-        self._pending_revivals: dict[ResourceKey, _PendingRevival] = {}
+        self._pending_revivals: set[ResourceKey] = set()
 
         self._valid_method_name_re = re.compile(r"^cmd_[A-Za-z][0-9A-Za-z_]{0,99}$")
         self._max_command_skew_s = 180
 
     @staticmethod
     def get_metadata(ep_dir: pathlib.Path, config: KubernetesEndpointConfig) -> dict:
-        user_config_template = load_user_config_template(
-            Endpoint.user_config_template_path(ep_dir, config)
-        )
-        user_config_schema = load_user_config_schema(
-            Endpoint.user_config_schema_path(ep_dir, config)
-        )
-        return {
-            "endpoint_version": __version__,
-            "python_version": platform.python_version(),
-            "hostname": socket.getfqdn(),
-            "local_user": pwd.getpwuid(os.getuid()).pw_name,
-            "endpoint_config": config.source_content,
-            "user_config_template": user_config_template,
-            "user_config_schema": user_config_schema,
-        }
+        return CoreEndpoint.get_metadata(ep_dir, config)
 
     def request_shutdown(self, sig_num=None, curr_stack_frame=None):
         self._time_to_stop = True
@@ -365,7 +326,6 @@ class KubernetesEndpoint:
             print(f"{hc}        >>> Endpoint ID: {pld} <<<", file=msg_out)
 
         self._install_signal_handlers()
-        self._started = True
         self._command.start()
         self._heartbeat_publisher.start()
 
@@ -388,28 +348,11 @@ class KubernetesEndpoint:
 
         self._heartbeat_publisher.stop(block=False)
 
-        try:
-            for key in list(self._managed) + list(self._pending_revivals):
-                try:
-                    self._controller.stop(key, tolerate_errors=True)
-                except Exception:
-                    log.debug(
-                        "Unable to delete Kubernetes resources for %s",
-                        key.ep_name,
-                        exc_info=True,
-                    )
-            self._controller.delete_all(tolerate_errors=True)
-        except Exception as e:
-            log.warning(
-                "Unable to delete all Kubernetes resources -- (%s) %s",
-                type(e).__name__,
-                e,
-            )
+        for key in list(self._managed) + list(self._pending_revivals):
+            self._controller.stop(key)
 
         self._managed.clear()
         self._pending_revivals.clear()
-        self._ep_name_keys.clear()
-        self._ep_name_identities.clear()
         self._cached_intents.clear()
 
         self._command.join(5)
@@ -657,16 +600,9 @@ class KubernetesEndpoint:
             ep_name=ep_name,
         )
 
-        bound_identity = self._ep_name_identities.get(ep_name)
-        if bound_identity is not None and bound_identity != key.globus_identity:
-            raise InvalidUserError(
-                "Endpoint name is already bound to a different identity"
-            )
-        existing_key = self._ep_name_keys.get(ep_name)
-        if existing_key is not None and existing_key != key:
-            raise InvalidUserError(
-                "Endpoint name is already bound to a different identity or pod user"
-            )
+        for active_key in self._managed.keys() | self._pending_revivals:
+            if active_key.ep_name == ep_name and active_key != key:
+                raise InvalidUserError("Endpoint name is already active")
 
         intent = KubernetesStartIntent(
             key=key,
@@ -678,35 +614,21 @@ class KubernetesEndpoint:
         )
 
         if key in self._pending_revivals:
-            self._pending_revivals[key].intent = intent
             self._cached_intents[key] = intent
-            log.info(
-                "User endpoint %s is waiting for its previous Pod deletion;"
-                " updated pending start request",
-                ep_name,
-            )
             return
 
         if key in self._managed:
-            log.info(
-                "User endpoint %s is already active; refreshing credentials and"
-                " caching start request for clean-exit grace",
-                ep_name,
-            )
             request = self._build_start_request(
                 intent, enckey=self._managed[key].enckey
             )
-            result = self._controller.update(request)
-            self._managed[key].state = result.state
+            self._controller.update(request)
             self._cached_intents[key] = intent
             return
 
         request = self._build_start_request(intent)
-        result = self._controller.start(request)
-        self._managed[key] = self._record_from_result(intent, result, request.enckey)
-        self._ep_name_keys[ep_name] = key
-        self._ep_name_identities[ep_name] = key.globus_identity
-        log.info("Started Kubernetes user endpoint %s (%s)", ep_name, result.pod_name)
+        self._controller.start(request)
+        self._managed[key] = request
+        log.info("Started Kubernetes user endpoint %s", ep_name)
 
     def _build_start_request(
         self, intent: KubernetesStartIntent, enckey: str | None = None
@@ -719,7 +641,6 @@ class KubernetesEndpoint:
                 intent.identity,
                 ep_name=intent.ep_name,
                 home_path=self._config.kubernetes.home_path,
-                work_path=self._config.kubernetes.work_path,
                 tmp_path=self._config.kubernetes.tmp_path,
                 user_config_schema=self._user_config_schema,
                 user_opts=intent.user_opts,
@@ -751,23 +672,6 @@ class KubernetesEndpoint:
             ep_info=ep_info,
         )
 
-    def _record_from_result(
-        self,
-        intent: KubernetesStartIntent,
-        result: PodStartResult,
-        enckey: str,
-    ) -> ManagedEndpointRecord:
-        return ManagedEndpointRecord(
-            key=intent.key,
-            ep_name=intent.ep_name,
-            identity=intent.identity,
-            state=result.state,
-            pod_name=result.pod_name,
-            secret_name=result.secret_name,
-            created_at=time.monotonic(),
-            enckey=enckey,
-        )
-
     def _poll_backend(self) -> None:
         events = self._controller.poll()
         for event in events:
@@ -775,152 +679,37 @@ class KubernetesEndpoint:
         self._reconcile_revivals()
 
     def _handle_pod_event(self, event: PodEvent) -> None:
-        record = self._managed.get(event.key)
-        if record is None:
-            if event.is_terminal and event.owned:
-                try:
-                    self._controller.stop(event.key, tolerate_errors=True)
-                except Exception:
-                    log.debug(
-                        "Unable to clean up unmanaged terminal Pod %s",
-                        event.pod_name,
-                        exc_info=True,
-                    )
+        if event.key not in self._managed or not event.is_terminal:
             return
+        self._managed.pop(event.key)
+        self._controller.stop(event.key)
 
-        if not event.is_terminal:
-            record.state = event.state
+        if event.is_clean_exit and not self._time_to_stop:
+            if event.key in self._cached_intents:
+                self._pending_revivals.add(event.key)
             return
-
-        self._managed.pop(event.key, None)
-        if self._ep_name_keys.get(record.ep_name) == event.key:
-            self._ep_name_keys.pop(record.ep_name, None)
-
-        if event.owned:
-            try:
-                self._controller.stop(event.key, tolerate_errors=True)
-            except Exception:
-                log.warning(
-                    "Unable to clean up terminal Kubernetes resources for %s (%s)",
-                    record.ep_name,
-                    type(event).__name__,
-                )
-
-        clean_exit = event.owned and (
-            event.state == PodState.SUCCEEDED or event.is_clean_exit
-        )
-        if clean_exit:
-            if self._time_to_stop:
-                self._cached_intents.pop(event.key, None)
-                log.info(
-                    "User endpoint %s exited cleanly during shutdown", record.ep_name
-                )
-                return
-            intent = self._cached_intents.get(event.key)
-            if intent is not None:
-                self._schedule_revival(intent)
-            else:
-                log.info(
-                    "User endpoint %s exited cleanly; no cached start request remains",
-                    record.ep_name,
-                )
-            return
-
         self._cached_intents.pop(event.key, None)
-        if event.state == PodState.MISSING:
-            log.warning(
-                "User endpoint Pod for %s disappeared; not reviving", record.ep_name
-            )
-            return
-        if not event.owned:
-            log.warning(
-                "User endpoint Pod for %s did not match its managed binding;"
-                " leaving foreign resources untouched",
-                record.ep_name,
-            )
-            return
-
-        log.warning(
-            "User endpoint %s stopped without a clean exit (exit code: %s, reason: %s);"
-            " not reviving",
-            record.ep_name,
-            event.exit_code,
-            event.reason,
-        )
-
-    def _schedule_revival(self, intent: KubernetesStartIntent) -> None:
-        window = max(
-            float(self._config.kubernetes.pod_delete_grace_period_s),
-            float(self._config.kubernetes.poll_interval_s),
-            1.0,
-        )
-        self._pending_revivals[intent.key] = _PendingRevival(
-            intent=intent, deadline=time.monotonic() + window
-        )
-        log.info(
-            "User endpoint %s stopped within grace period; waiting for Pod"
-            " deletion before starting a new instance",
-            intent.ep_name,
-        )
+        log.info("User endpoint %s stopped (%s)", event.key.ep_name, event.state)
 
     def _reconcile_revivals(self) -> None:
-        if not self._pending_revivals:
-            return
-        now = time.monotonic()
-        for key, pending in list(self._pending_revivals.items()):
-            if now >= pending.deadline or pending.attempts >= _REVIVAL_MAX_ATTEMPTS:
-                self._pending_revivals.pop(key, None)
-                self._cached_intents.pop(key, None)
-                log.warning(
-                    "Timed out waiting for Pod deletion before reviving %s",
-                    pending.intent.ep_name,
-                )
+        for key in list(self._pending_revivals):
+            intent = self._cached_intents.get(key)
+            if intent is None:
+                self._pending_revivals.discard(key)
+                continue
+            try:
+                request = self._build_start_request(intent)
+                self._controller.start(request)
+            except KubernetesResourceConflict:
+                continue  # Pod deletion is asynchronous; try on the next poll.
+            except Exception:
+                log.exception("Unable to revive user endpoint %s", key.ep_name)
                 self._send_failure_notice(
-                    {"amqp_creds": pending.intent.amqp_creds},
+                    {"amqp_creds": intent.amqp_creds},
                     msg="Unable to restart user endpoint after a clean exit",
                 )
-                continue
-            pending.attempts += 1
-            self._revive(pending.intent)
-
-    def _revive(self, intent: KubernetesStartIntent) -> None:
-        try:
-            request = self._build_start_request(intent)
-            result = self._controller.start(request)
-        except KubernetesOwnershipError:
-            self._fail_revival(intent)
-            return
-        except KubernetesResourceConflict:
-            log.debug(
-                "User endpoint %s Pod is still being deleted; retrying on a later poll",
-                intent.ep_name,
-            )
-            return
-        except Exception:
-            self._fail_revival(intent, exc_info=True)
-            return
-        self._managed[intent.key] = self._record_from_result(
-            intent, result, request.enckey
-        )
-        self._ep_name_keys[intent.ep_name] = intent.key
-        self._ep_name_identities[intent.ep_name] = intent.key.globus_identity
-        self._pending_revivals.pop(intent.key, None)
-        self._cached_intents.pop(intent.key, None)
-        log.info(
-            "User endpoint %s stopped within grace period; started a new instance",
-            intent.ep_name,
-        )
-
-    def _fail_revival(
-        self, intent: KubernetesStartIntent, *, exc_info: bool = False
-    ) -> None:
-        self._pending_revivals.pop(intent.key, None)
-        self._cached_intents.pop(intent.key, None)
-        if exc_info:
-            log.exception("Unable to revive user endpoint %s", intent.ep_name)
-        else:
-            log.error("Unable to revive user endpoint %s", intent.ep_name)
-        self._send_failure_notice(
-            {"amqp_creds": intent.amqp_creds},
-            msg="Unable to restart user endpoint after a clean exit",
-        )
+            else:
+                self._managed[key] = request
+                log.info("Revived Kubernetes user endpoint %s", key.ep_name)
+            self._pending_revivals.discard(key)
+            self._cached_intents.pop(key, None)

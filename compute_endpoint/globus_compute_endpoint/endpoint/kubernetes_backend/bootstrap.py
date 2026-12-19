@@ -30,10 +30,7 @@ def build_bootstrap_payload(request: KubernetesStartRequest) -> str:
     if request.allowed_functions is not None:
         payload["allowed_functions"] = list(request.allowed_functions)
 
-    try:
-        return json.dumps(payload, separators=(",", ":"), sort_keys=True)
-    except (TypeError, ValueError) as e:
-        raise ValueError("bootstrap payload is not JSON serializable") from e
+    return json.dumps(payload, separators=(",", ":"), sort_keys=True)
 
 
 def build_credentials_payload(amqp_creds: dict, enckey: str) -> str:
@@ -42,11 +39,6 @@ def build_credentials_payload(amqp_creds: dict, enckey: str) -> str:
     The plaintext is exactly ``{"amqp_creds": ...}``.  The ciphertext is ASCII
     because Fernet tokens are URL-safe base64.
     """
-    if not isinstance(amqp_creds, dict):
-        raise ValueError("amqp_creds must be a dictionary")
-    if not isinstance(enckey, str) or not enckey:
-        raise ValueError("enckey must be a non-empty string")
-
     plaintext = json.dumps(
         {"amqp_creds": amqp_creds}, separators=(",", ":"), sort_keys=True
     ).encode()

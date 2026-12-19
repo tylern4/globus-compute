@@ -70,7 +70,6 @@ def _render(
         mapped_identity,
         ep_name="alice-ep",
         home_path=home_path,
-        work_path=work_path,
         tmp_path=tmp_path,
         user_config_schema=user_config_schema,
         user_opts=user_opts,
@@ -105,45 +104,6 @@ def test_accepts_local_engines(
         "ProcessPoolEngine",
         "GlobusComputeEngine",
     }
-
-
-@pytest.mark.parametrize(
-    "engine_yaml",
-    (
-        "heartbeat_period: 10\n",
-        "engine: not-a-mapping\n",
-        "engine:\n  type: GlobusMPIEngine\n  provider:\n    type: LocalProvider\n",
-        "engine:\n  type: GlobusComputeEngine\n",
-        "engine:\n  type: GlobusComputeEngine\n  provider:\n    type: SlurmProvider\n",
-        (
-            "engine:\n  type: GlobusComputeEngine\n"
-            "  provider:\n    type: KubernetesProvider\n"
-        ),
-        "engine:\n  type: ThreadPoolEngine\n  provider:\n    type: LocalProvider\n",
-        "engine:\n  type: ProcessPoolEngine\n  provider:\n    type: LocalProvider\n",
-    ),
-)
-def test_rejects_non_local_or_malformed_engine(
-    parent_config, template_path, mapped_identity, engine_yaml
-):
-    with pytest.raises(ValueError):
-        _render(
-            parent_config, template_path, mapped_identity, template_text=engine_yaml
-        )
-
-
-@pytest.mark.parametrize(
-    "key",
-    ("high_assurance", "audit_log_path", "pam", "kubernetes"),
-)
-def test_rejects_unsupported_top_level_rendered_settings(
-    parent_config, template_path, mapped_identity, key
-):
-    template_text = f"{key}: true\nengine:\n  type: ThreadPoolEngine\n"
-    with pytest.raises(ValueError, match="may not contain"):
-        _render(
-            parent_config, template_path, mapped_identity, template_text=template_text
-        )
 
 
 def test_template_exposes_typed_mapped_identity_without_nss(
@@ -257,43 +217,6 @@ def test_user_opt_schema_validation(parent_config, template_path, mapped_identit
             user_config_schema=schema,
             user_opts={"unexpected": 1},
         )
-
-
-@pytest.mark.parametrize(
-    "path_yaml,allowed",
-    (
-        ("paths:\n  endpoint_dir: /work/ep\n", True),
-        ("paths:\n  endpoint_dir: relative/ep\n", True),
-        ("paths:\n  endpoint_dir: /tmp/ep\n", True),
-        ("paths:\n  endpoint_dir: /home/poduser/ep\n", True),
-        ("paths:\n  endpoint_dir: /etc/globus\n", False),
-        ("paths:\n  endpoint_dir: /tmp/../etc/passwd\n", False),
-        ("paths:\n  endpoint_dir: 123\n", False),
-        ("paths: not-a-mapping\n", False),
-    ),
-)
-def test_rendered_paths_are_confined_to_writable_roots(
-    parent_config, template_path, mapped_identity, path_yaml, allowed
-):
-    template_text = f"{path_yaml}engine:\n  type: ThreadPoolEngine\n"
-    if allowed:
-        parsed = yaml.safe_load(
-            _render(
-                parent_config,
-                template_path,
-                mapped_identity,
-                template_text=template_text,
-            )
-        )
-        assert parsed["engine"]["type"] == "ThreadPoolEngine"
-    else:
-        with pytest.raises(ValueError):
-            _render(
-                parent_config,
-                template_path,
-                mapped_identity,
-                template_text=template_text,
-            )
 
 
 def test_template_can_extend_sibling_files(

@@ -43,8 +43,6 @@ def test_config_parses_top_level_kubernetes_mapping(tmp_path):
             pod_delete_grace_period_s=5,
             pod_termination_grace_period_s=10,
             poll_interval_s=0.5,
-            pod_labels={"site": "spin"},
-            pod_annotations={"example.org/note": "admin supplied"},
         )
     )
 
@@ -70,8 +68,6 @@ def test_config_parses_top_level_kubernetes_mapping(tmp_path):
     assert config.kubernetes.pod_delete_grace_period_s == 5
     assert config.kubernetes.pod_termination_grace_period_s == 10
     assert config.kubernetes.poll_interval_s == 0.5
-    assert config.kubernetes.pod_labels == {"site": "spin"}
-    assert config.kubernetes.pod_annotations == {"example.org/note": "admin supplied"}
 
 
 def test_load_config_yaml_selects_kubernetes_endpoint_config(tmp_path):

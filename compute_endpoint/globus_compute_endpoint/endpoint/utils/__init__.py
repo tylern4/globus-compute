@@ -312,41 +312,15 @@ def make_credential_provider(
     connection information for the task, result, and heartbeat queues.
     """
     if cred_path is not None:
-        if cred_fd is not None or reg_info is not None:
-            raise ValueError(
-                "Credential path cannot be combined with a file descriptor or"
-                " static registration information"
-            )
-        if not key:
-            raise ValueError("Missing required encryption key")
-
         from cryptography.fernet import Fernet
 
         _cred_path = _os.fspath(cred_path)
         del cred_fd, cred_path, reg_info
 
         def _credential_provider() -> dict:
-            try_count = 1
-            while True:
-                try:
-                    with open(_cred_path, "rb") as cred_f:
-                        dyn_data_b = cred_f.read()
-
-                    enc = Fernet(key)
-                    creds = json.loads(enc.decrypt(dyn_data_b))
-                    if not creds:
-                        raise ValueError("Credentials empty or not written")
-                    return creds
-                except Exception as exc:
-                    if try_count < 1:
-                        raise
-                    # A projected Secret may be between updates. Reopen the path
-                    # once after a short delay rather than retaining an open file.
-                    try_count -= 1
-                    exc_type = type(exc).__name__
-                    msg = f"Failed to collect credentials from file: ({exc_type})"
-                    print(msg, file=sys.stderr, flush=True)
-                    time.sleep(1)
+            with open(_cred_path, "rb") as cred_f:
+                encrypted = cred_f.read()
+            return json.loads(Fernet(key).decrypt(encrypted))
 
     # The non-"else" branches are only required so long as we support pre-"credential
     # refreshing" CEPs.  The clock starts ticking from Sep, 2026.

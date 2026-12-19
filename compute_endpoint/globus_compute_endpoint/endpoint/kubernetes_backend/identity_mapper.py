@@ -8,22 +8,14 @@ import uuid
 from collections import abc
 from dataclasses import dataclass
 
-# Version of the static Kubernetes identity-mapping file format.  This is
-# intentionally separate from the Globus POSIX identity-mapping format: the
-# Kubernetes mapper must never consult NSS/pwd or host groups.
-KUBERNETES_IDENTITY_MAPPING_VERSION = 1
-
 
 class KubernetesIdentityMappingError(ValueError):
-    """Raised when a Kubernetes identity mapping cannot be loaded or applied."""
+    """The incoming identity set does not identify exactly one configured user."""
 
 
 @dataclass(frozen=True)
 class PodUser:
-    """Numeric identity for the user endpoint container.
-
-    This deliberately contains no ``pwd`` record and no host group lookup.
-    """
+    """Numeric Pod identity; no host account or NSS lookups are involved."""
 
     uid: int
     gid: int
@@ -31,14 +23,11 @@ class PodUser:
 
     @property
     def groups(self) -> tuple[int, ...]:
-        """All groups, including the primary GID, in deterministic order."""
         return tuple(sorted({self.gid, *self.supplemental_groups}))
 
 
 @dataclass(frozen=True)
 class KubernetesMappedIdentity:
-    """Result of a successful Kubernetes identity mapping."""
-
     globus_identity: str
     poduser: PodUser
 
@@ -49,226 +38,84 @@ class _MappingEntry:
     match_patterns: tuple[tuple[str, re.Pattern[str]], ...]
     poduser: PodUser
 
-    def matches(self, identity: t.Mapping[str, t.Any]) -> bool:
-        sub = identity["sub"]
-        if self.globus_identity is not None and sub != self.globus_identity:
+    def matches(self, identity: abc.Mapping[str, t.Any]) -> bool:
+        if self.globus_identity not in (None, identity["sub"]):
             return False
-        for attr, pattern in self.match_patterns:
-            value = identity.get(attr)
-            if not isinstance(value, str) or pattern.fullmatch(value) is None:
-                return False
-        return True
-
-
-def _parse_poduser(raw: t.Any, index: int) -> PodUser:
-    where = f"mappings[{index}].poduser"
-    if "uid" not in raw or "gid" not in raw:
-        raise KubernetesIdentityMappingError(f"{where} requires uid and gid")
-    return PodUser(
-        uid=raw["uid"],
-        gid=raw["gid"],
-        supplemental_groups=tuple(sorted(raw.get("supplemental_groups", []))),
-    )
-
-
-def _parse_entry(raw: t.Any, index: int) -> _MappingEntry:
-    where = f"mappings[{index}]"
-    if "poduser" not in raw:
-        raise KubernetesIdentityMappingError(f"{where} requires poduser")
-
-    globus_identity = None
-    if "globus_identity" in raw:
-        globus_identity = raw["globus_identity"]
-        if not isinstance(globus_identity, str):
-            raise KubernetesIdentityMappingError(
-                f"{where}.globus_identity must be a UUID string"
-            )
-        try:
-            globus_identity = str(uuid.UUID(globus_identity))
-        except (ValueError, AttributeError, TypeError) as e:
-            raise KubernetesIdentityMappingError(
-                f"{where}.globus_identity must be a UUID string"
-            ) from e
-
-    patterns: list[tuple[str, re.Pattern[str]]] = []
-    if "match" in raw:
-        match_raw = raw["match"]
-        if not match_raw:
-            raise KubernetesIdentityMappingError(
-                f"{where}.match must contain at least one attribute"
-            )
-        for attr, pattern_text in match_raw.items():
-            if not isinstance(pattern_text, str) or not pattern_text:
-                raise KubernetesIdentityMappingError(
-                    f"{where}.match.{attr} must be a non-empty regex string"
-                )
-            try:
-                patterns.append((attr, re.compile(pattern_text)))
-            except re.error as e:
-                raise KubernetesIdentityMappingError(
-                    f"{where}.match.{attr} is not a valid regular expression"
-                ) from e
-
-    if globus_identity is None and not patterns:
-        raise KubernetesIdentityMappingError(
-            f"{where} requires globus_identity or match"
+        return all(
+            isinstance(identity.get(attr), str)
+            and pattern.fullmatch(identity[attr]) is not None
+            for attr, pattern in self.match_patterns
         )
-
-    return _MappingEntry(
-        globus_identity=globus_identity,
-        match_patterns=tuple(patterns),
-        poduser=_parse_poduser(raw["poduser"], index),
-    )
 
 
 class KubernetesIdentityMapper:
-    """Load and apply the versioned static Kubernetes identity mapping.
-
-    Example file::
-
-        {
-          "version": 1,
-          "mappings": [
-            {
-              "globus_identity": "11111111-1111-1111-1111-111111111111",
-              "poduser": {
-                "uid": 12345,
-                "gid": 12345,
-                "supplemental_groups": [54321]
-              }
-            },
-            {
-              "match": {"email": ".*@example\\.org"},
-              "poduser": {"uid": 12346, "gid": 12346}
-            }
-          ]
-        }
-
-    Matching is fail-closed: exactly one submitted Globus identity must match,
-    and that identity must resolve to exactly one pod user.  This class is
-    static for the prototype; it does not watch the file for changes.
-    """
+    """Match submitted identity data to the administrator's static pod users."""
 
     def __init__(self, config_path: str | pathlib.Path):
         self.config_path = pathlib.Path(config_path)
-        self.version = KUBERNETES_IDENTITY_MAPPING_VERSION
-        self._mappings: tuple[_MappingEntry, ...] = ()
-        self.load()
-
-    def load(self) -> None:
         try:
             raw = json.loads(self.config_path.read_text())
         except FileNotFoundError as e:
             raise KubernetesIdentityMappingError(
                 f"Kubernetes identity mapping file not found ({self.config_path})"
             ) from e
-        except OSError as e:
-            raise KubernetesIdentityMappingError(
-                f"Unable to read Kubernetes identity mapping file ({type(e).__name__})"
-            ) from e
-        except json.JSONDecodeError as e:
-            raise KubernetesIdentityMappingError(
-                "Kubernetes identity mapping file is not valid JSON"
-            ) from e
-
-        version = raw.get("version")
-        if (
-            isinstance(version, bool)
-            or not isinstance(version, int)
-            or version != KUBERNETES_IDENTITY_MAPPING_VERSION
-        ):
-            raise KubernetesIdentityMappingError(
-                "Kubernetes identity mapping version must be"
-                f" {KUBERNETES_IDENTITY_MAPPING_VERSION}"
+        self._mappings = tuple(
+            _MappingEntry(
+                globus_identity=(
+                    str(uuid.UUID(entry["globus_identity"]))
+                    if entry.get("globus_identity") is not None
+                    else None
+                ),
+                match_patterns=tuple(
+                    (attr, re.compile(pattern))
+                    for attr, pattern in entry.get("match", {}).items()
+                ),
+                poduser=PodUser(
+                    uid=entry["poduser"]["uid"],
+                    gid=entry["poduser"]["gid"],
+                    supplemental_groups=tuple(
+                        sorted(entry["poduser"].get("supplemental_groups", []))
+                    ),
+                ),
             )
-
-        mappings_raw = raw.get("mappings")
-        if not isinstance(mappings_raw, list) or not mappings_raw:
-            raise KubernetesIdentityMappingError(
-                "Kubernetes identity mapping requires a non-empty mappings list"
-            )
-        parsed = tuple(
-            _parse_entry(entry, index) for index, entry in enumerate(mappings_raw)
+            for entry in raw["mappings"]
         )
-        explicit_identities = [
-            entry.globus_identity
-            for entry in parsed
-            if entry.globus_identity is not None
-        ]
-        if len(set(explicit_identities)) != len(explicit_identities):
-            raise KubernetesIdentityMappingError(
-                "Kubernetes identity mapping contains duplicate globus_identity entries"
-            )
-        self._mappings = parsed
-
-    @property
-    def mappings(self) -> tuple[_MappingEntry, ...]:
-        return self._mappings
 
     def map_identities(
         self, identity_set: t.Iterable[t.Mapping[str, t.Any]]
     ) -> KubernetesMappedIdentity:
-        """Map a submitted identity set to one Kubernetes pod user.
-
-        :raises KubernetesIdentityMappingError: if the identity set is malformed,
-            no mapping matches, or the result is ambiguous.
-        """
-        if isinstance(identity_set, (str, bytes)) or not isinstance(
-            identity_set, abc.Iterable
-        ):
-            raise KubernetesIdentityMappingError(
-                "identity_set must be an iterable of identity mappings"
-            )
-
+        """Only the server-supplied identity set needs validation here."""
         identities: dict[str, abc.Mapping[str, t.Any]] = {}
-        for index, identity in enumerate(identity_set):
+        for identity in identity_set:
             if not isinstance(identity, abc.Mapping):
-                raise KubernetesIdentityMappingError(
-                    f"identity_set[{index}] must be a mapping"
-                )
+                raise KubernetesIdentityMappingError("Identity must be a mapping")
             sub = identity.get("sub")
-            if not isinstance(sub, str) or not sub:
-                raise KubernetesIdentityMappingError(
-                    f"identity_set[{index}] is missing a string sub"
-                )
+            if not isinstance(sub, str):
+                raise KubernetesIdentityMappingError("Identity is missing a string sub")
             try:
                 canonical = str(uuid.UUID(sub))
-            except (ValueError, AttributeError, TypeError) as e:
+            except ValueError as e:
                 raise KubernetesIdentityMappingError(
-                    f"identity_set[{index}].sub must be a UUID"
+                    "Identity sub must be a UUID"
                 ) from e
             normalized = {**identity, "sub": canonical}
             existing = identities.get(canonical)
-            if existing is not None and dict(existing) != normalized:
+            if existing is not None and existing != normalized:
                 raise KubernetesIdentityMappingError(
-                    f"identity_set contains conflicting entries for {canonical}"
+                    "Conflicting entries for the same identity"
                 )
             identities[canonical] = normalized
 
-        matches: list[tuple[str, PodUser]] = []
-        for entry in self._mappings:
-            for sub, identity in identities.items():
-                if entry.matches(identity):
-                    matches.append((sub, entry.poduser))
-
+        matches = [
+            (sub, entry.poduser)
+            for entry in self._mappings
+            for sub, identity in identities.items()
+            if entry.matches(identity)
+        ]
         if not matches:
-            raise KubernetesIdentityMappingError(
-                "No Kubernetes identity mapping matched the submitted identity set"
-            )
-
-        matched_subs = {sub for sub, _ in matches}
-        if len(matched_subs) != 1:
-            raise KubernetesIdentityMappingError(
-                "Identity set matched multiple Globus identities; refusing to choose"
-            )
-
-        matched_podusers = {poduser for _, poduser in matches}
-        if len(matched_podusers) != 1:
-            raise KubernetesIdentityMappingError(
-                "Globus identity matched multiple pod users; refusing to choose"
-            )
-
-        return KubernetesMappedIdentity(
-            globus_identity=next(iter(matched_subs)),
-            poduser=next(iter(matched_podusers)),
-        )
+            raise KubernetesIdentityMappingError("No identity mapping matched")
+        subjects = {sub for sub, _ in matches}
+        podusers = {poduser for _, poduser in matches}
+        if len(subjects) != 1 or len(podusers) != 1:
+            raise KubernetesIdentityMappingError("Identity mapping is ambiguous")
+        return KubernetesMappedIdentity(subjects.pop(), podusers.pop())

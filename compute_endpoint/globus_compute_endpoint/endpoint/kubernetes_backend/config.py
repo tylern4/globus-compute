@@ -58,11 +58,6 @@ class KubernetesSettings(BaseModel):
     kubeconfig_path: str | None = None
     kube_context: str | None = None
 
-    # Optional administrator metadata.  Managed keys overwrite these when
-    # manifests are built.
-    pod_labels: dict[str, str] = Field(default_factory=dict)
-    pod_annotations: dict[str, str] = Field(default_factory=dict)
-
 
 class KubernetesEndpointConfig(CoreEndpointConfig):
     """Core endpoint configuration for the Kubernetes lifecycle.

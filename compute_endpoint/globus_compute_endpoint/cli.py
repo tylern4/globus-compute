@@ -820,8 +820,13 @@ def _get_core_endpoint_class(ep_config: CoreEndpointConfig):
 
 
 def _do_register_endpoint(
-    ep_dir: pathlib.Path, ep_config: CoreEndpointConfig, ep_uuid: str | None
+    ep_dir: pathlib.Path,
+    ep_config: CoreEndpointConfig,
+    ep_uuid: str | None,
+    endpoint_class=None,
 ) -> dict:
+    if endpoint_class is None:
+        endpoint_class = _get_core_endpoint_class(ep_config)
     multi_user = (
         True if get_endpoint_manager(ep_config) == "kubernetes" else is_privileged()
     )
@@ -835,7 +840,7 @@ def _do_register_endpoint(
         reg_info = gcc.register_endpoint(
             name=ep_dir.name,
             endpoint_id=ep_uuid or Endpoint.get_endpoint_id(ep_dir),
-            metadata=CoreEndpoint.get_metadata(ep_dir, ep_config),
+            metadata=endpoint_class.get_metadata(ep_dir, ep_config),
             public=ep_config.public,
             multi_user=multi_user,
             display_name=ep_config.display_name,
@@ -949,7 +954,9 @@ def _start_core_endpoint(
             )
 
         endpoint_class = _get_core_endpoint_class(ep_config)
-        reg_info = _do_register_endpoint(ep_dir, ep_config, endpoint_uuid)
+        reg_info = _do_register_endpoint(
+            ep_dir, ep_config, endpoint_uuid, endpoint_class
+        )
         error_exit_ctx.reg_info = reg_info
 
         # detach after reading config and registration so errors are still printed to

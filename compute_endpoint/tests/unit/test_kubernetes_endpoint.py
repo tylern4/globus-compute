@@ -12,7 +12,6 @@ from unittest import mock
 import pytest
 from globus_compute_common.messagepack import unpack
 from globus_compute_endpoint.endpoint import kubernetes_endpoint as ke_mod
-from globus_compute_endpoint.endpoint.config import CoreEndpointConfig
 from globus_compute_endpoint.endpoint.kubernetes_backend.config import (
     KubernetesEndpointConfig,
 )
@@ -21,9 +20,7 @@ from globus_compute_endpoint.endpoint.kubernetes_backend.controller import (
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.records import (
     KubernetesAPIError,
-    KubernetesOwnershipError,
     PodEvent,
-    PodStartResult,
     PodState,
     ResourceKey,
 )
@@ -122,35 +119,18 @@ class FakeController:
     def __init__(
         self,
         settings,
-        parent_endpoint_id=None,
         *,
         start_error: Exception | None = None,
-        update_error: Exception | None = None,
-        stop_error: Exception | None = None,
         fail_start_after: int | None = None,
         poll_events: list[list[PodEvent]] | None = None,
     ):
         self.settings = settings
-        self.parent_endpoint_id = parent_endpoint_id
         self.start_error = start_error
-        self.update_error = update_error
-        self.stop_error = stop_error
         self.fail_start_after = fail_start_after
         self.poll_events = list(poll_events or [])
         self.start_calls: list = []
         self.update_calls: list = []
-        self.stop_calls: list[tuple[ResourceKey, bool]] = []
-        self.delete_all_calls: list[bool] = []
-
-    def _result(self, request, *, created: bool, updated: bool) -> PodStartResult:
-        return PodStartResult(
-            key=request.key,
-            pod_name=request.key.pod_name(self.settings.name_prefix),
-            secret_name=request.key.secret_name(self.settings.name_prefix),
-            state=PodState.PENDING,
-            created=created,
-            updated=updated,
-        )
+        self.stop_calls: list[ResourceKey] = []
 
     def start(self, request):
         self.start_calls.append(request)
@@ -159,26 +139,17 @@ class FakeController:
             or len(self.start_calls) > self.fail_start_after
         ):
             raise self.start_error
-        return self._result(request, created=True, updated=False)
 
     def update(self, request):
         self.update_calls.append(request)
-        if self.update_error is not None:
-            raise self.update_error
-        return self._result(request, created=False, updated=True)
 
     def poll(self):
         if self.poll_events:
             return self.poll_events.pop(0)
         return []
 
-    def stop(self, key, *, tolerate_errors=False):
-        self.stop_calls.append((key, tolerate_errors))
-        if self.stop_error is not None:
-            raise self.stop_error
-
-    def delete_all(self, *, tolerate_errors=True):
-        self.delete_all_calls.append(tolerate_errors)
+    def stop(self, key):
+        self.stop_calls.append(key)
 
 
 def make_amqp_creds(uep_uuid: str, *, tag: str = "creds") -> dict:
@@ -353,11 +324,7 @@ def install_real_controller(ep: KubernetesEndpoint, fake_api, *, clock=None):
     kwargs = {"core_api": fake_api}
     if clock is not None:
         kwargs["clock"] = clock
-    controller = KubernetesPodController(
-        ep._config.kubernetes,
-        ep._endpoint_uuid_str,
-        **kwargs,
-    )
+    controller = KubernetesPodController(ep._config.kubernetes, **kwargs)
     ep._controller = controller
     return controller
 
@@ -375,27 +342,11 @@ def test_constructor_writes_endpoint_json(endpoint_factory):
     assert ep._heartbeat_publisher.kwargs["cred_fn"]()["queue"] == "heartbeats"
 
 
-def test_constructor_rejects_non_kubernetes_config(tmp_path, notices):
-    with pytest.raises(TypeError, match="KubernetesEndpointConfig"):
-        KubernetesEndpoint(
-            tmp_path,
-            str(uuid.uuid4()),
-            CoreEndpointConfig(),
-            {},
-        )
-
-
 def test_constructor_requires_identity_mapping_file(tmp_path, notices):
     with pytest.raises(MessageSystemExit) as exc_info:
         config = KubernetesEndpointConfig(kubernetes={"image": "img"})
         reg_info = {"endpoint_id": str(uuid.uuid4())}
         KubernetesEndpoint(tmp_path, None, config, reg_info)
-    assert exc_info.value.code == os.EX_CONFIG
-
-
-def test_constructor_fails_closed_on_invalid_identity_mapping(endpoint_factory):
-    with pytest.raises(MessageSystemExit) as exc_info:
-        endpoint_factory(raw_idmap='{"version": 2, "mappings": []}')
     assert exc_info.value.code == os.EX_CONFIG
 
 
@@ -530,7 +481,6 @@ def test_extreme_or_malformed_timestamp_returns_without_lifecycle_change(
 
     assert ep._controller.start_calls == []
     assert ep._controller.stop_calls == []
-    assert ep._controller.delete_all_calls == []
     ep.request_shutdown.assert_not_called()
     assert len(notices) == notice_count
 
@@ -672,8 +622,6 @@ def test_start_endpoint_happy_path_builds_complete_request(endpoint_factory, not
     assert "heartbeat_period: 12" in request.config_yaml
     assert notices == []
     assert list(ep._managed) == [request.key]
-    assert ep._ep_name_keys == {"alice-ep": request.key}
-    assert ep._ep_name_identities == {"alice-ep": IDENTITY_A}
     assert ep._cached_intents == {}
 
 
@@ -698,9 +646,7 @@ def test_start_endpoint_rendering_failure_sends_notice(
     endpoint_factory, notices, caplog
 ):
     ep = endpoint_factory(
-        template_text=(
-            "engine:\n  type: GlobusMPIEngine\n  provider:\n    type: LocalProvider\n"
-        )
+        template_text="engine:\n  type: ThreadPoolEngine\ninvalid: {{ required_option }}"
     )
     with caplog.at_level("ERROR"):
         dispatch(ep, make_command_body())
@@ -768,7 +714,6 @@ def test_controller_start_failure_reported_and_not_managed(endpoint_factory, not
     assert len(ep._controller.start_calls) == 1
     assert len(ep._controller.update_calls) == 0
     assert ep._managed == {}
-    assert ep._ep_name_keys == {}
     assert len(notices) == 1
 
 
@@ -849,7 +794,7 @@ def test_duplicate_start_reuses_key_for_existing_credential_provider(
     cred_path.write_text(secret["stringData"]["credentials.enc"])
     assert credential_provider() == {"amqp_creds": second_creds}
     assert ep._managed[key].enckey == original_key
-    assert original_key not in repr(ep._managed[key])
+    assert original_key not in repr(ep._managed)
     assert notices == []
 
 
@@ -881,49 +826,35 @@ def test_duplicate_endpoint_name_with_different_binding_rejected(
     assert len(ep._managed) == 1
     assert len(notices) == 1
     assert "unexpected error" in (notices[0][1] or "")
-    assert "already bound" in caplog.text
-
-
-def test_duplicate_start_update_ownership_error_reported(endpoint_factory, notices):
-    ep = endpoint_factory()
-    dispatch(ep, make_command_body())
-    key = next(iter(ep._managed))
-    ep._controller.update_error = KubernetesOwnershipError("tampered Pod")
-    dispatch(ep, make_command_body())
-    assert len(ep._controller.update_calls) == 1
-    assert list(ep._managed) == [key]
-    assert ep._cached_intents == {}
-    assert len(notices) == 1
+    assert "already active" in caplog.text
 
 
 # -- polling, cleanup, revival, shutdown ------------------------------
 
 
-def test_poll_backend_keeps_pending_running_and_deleting_active(
-    endpoint_factory, notices
-):
+def test_pending_revival_retains_active_endpoint_name(endpoint_factory, notices):
     ep = endpoint_factory()
-    fake_api = FakeCoreV1Api()
-    controller = install_real_controller(ep, fake_api)
     dispatch(ep, make_command_body())
-    key = next(iter(ep._managed))
-    pod_name = key.pod_name(ep._config.kubernetes.name_prefix)
+    first_key = next(iter(ep._managed))
+    dispatch(ep, make_command_body(kwargs=make_start_kwargs(tag="cached")))
+    ep._handle_pod_event(PodEvent(key=first_key, state=PodState.SUCCEEDED, exit_code=0))
+    assert first_key in ep._pending_revivals
 
-    ep._poll_backend()
-    assert ep._managed[key].state == PodState.PENDING
-    assert key in ep._ep_name_keys.values()
+    dispatch(
+        ep,
+        make_command_body(
+            identity_set=[{"sub": IDENTITY_B}],
+            effective_identity=IDENTITY_B,
+        ),
+    )
 
-    pod_phase(fake_api, ep._config.kubernetes.namespace, pod_name, "Running")
-    ep._poll_backend()
-    assert ep._managed[key].state == PodState.RUNNING
+    assert len(notices) == 1
+    assert len(ep._controller.start_calls) == 1
+    assert ep._pending_revivals == {first_key}
 
-    fake_api.pods[(ep._config.kubernetes.namespace, pod_name)]["metadata"][
-        "deletionTimestamp"
-    ] = "2026-01-01T00:00:00Z"
-    ep._poll_backend()
-    assert ep._managed[key].state == PodState.DELETING
-    assert key in ep._managed
-    assert key in controller.managed_keys()
+    ep._reconcile_revivals()
+    assert list(ep._managed) == [first_key]
+    assert len(ep._controller.start_calls) == 2
 
 
 class DeferredDeleteFakeCoreV1Api(FakeCoreV1Api):
@@ -993,40 +924,11 @@ def test_revival_waits_for_asynchronous_pod_deletion(endpoint_factory, notices):
 
     ep._poll_backend()
 
-    assert ep._pending_revivals == {}
+    assert ep._pending_revivals == set()
     assert key not in ep._cached_intents
     assert list(ep._managed) == [key]
     assert len(fake_api.names_for_op("create_pod")) == 2
     assert notices == []
-
-
-def test_pending_revival_has_bounded_timeout(endpoint_factory, notices):
-    ep = endpoint_factory()
-    fake_api = DeferredDeleteFakeCoreV1Api(deletions_remaining=100)
-    install_real_controller(ep, fake_api)
-    dispatch(ep, make_command_body())
-    key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
-    dispatch(ep, make_command_body())
-    pod_phase(
-        fake_api,
-        settings.namespace,
-        key.pod_name(settings.name_prefix),
-        "Succeeded",
-        exit_code=0,
-    )
-    ep._poll_backend()
-    assert key in ep._pending_revivals
-
-    ep._pending_revivals[key].deadline = 0
-    ep._reconcile_revivals()
-
-    assert ep._pending_revivals == {}
-    assert key not in ep._cached_intents
-    assert ep._managed == {}
-    assert len(fake_api.names_for_op("create_pod")) == 1
-    assert len(notices) == 1
-    assert "restart" in (notices[0][1] or "").lower()
 
 
 def test_clean_exit_with_cached_intent_revives_once(endpoint_factory, notices):
@@ -1069,7 +971,6 @@ def test_clean_exit_with_cached_intent_revives_once(endpoint_factory, notices):
     )
     assert list(ep._managed) == [key]
     assert key not in ep._cached_intents
-    assert ep._ep_name_keys == {"alice-ep": key}
 
     # The revived instance has no new cached intent, so a second clean exit
     # is not revived (mirrors CoreEndpoint's one-shot cache behavior).
@@ -1085,7 +986,6 @@ def test_clean_exit_with_cached_intent_revives_once(endpoint_factory, notices):
     assert (settings.namespace, pod_name) not in fake_api.pods
     assert (settings.namespace, secret_name) not in fake_api.secrets
     assert ep._managed == {}
-    assert ep._ep_name_keys == {}
 
 
 def test_clean_exit_without_cached_intent_does_not_revive(endpoint_factory, notices):
@@ -1148,7 +1048,6 @@ def test_failed_exit_with_cached_intent_is_not_revived(
     assert (settings.namespace, pod_name) not in fake_api.pods
     assert (settings.namespace, secret_name) not in fake_api.secrets
     assert ep._managed == {}
-    assert ep._ep_name_keys == {}
     assert notices == []
 
 
@@ -1200,7 +1099,6 @@ def test_startup_timeout_is_failed_and_not_revived(endpoint_factory, notices):
     assert (settings.namespace, pod_name) not in fake_api.pods
     assert (settings.namespace, secret_name) not in fake_api.secrets
     assert ep._managed == {}
-    assert ep._ep_name_keys == {}
     assert notices == []
 
 
@@ -1222,33 +1120,6 @@ def test_missing_pod_removes_binding_without_revival(endpoint_factory, notices):
     assert (settings.namespace, pod_name) not in fake_api.pods
     assert (settings.namespace, secret_name) not in fake_api.secrets
     assert ep._managed == {}
-    assert ep._ep_name_keys == {}
-    assert notices == []
-
-
-def test_ownership_mismatch_leaves_foreign_resources_untouched(
-    endpoint_factory, notices
-):
-    ep = endpoint_factory()
-    fake_api = FakeCoreV1Api()
-    install_real_controller(ep, fake_api)
-    dispatch(ep, make_command_body())
-    key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
-    pod_name = key.pod_name(settings.name_prefix)
-    secret_name = key.secret_name(settings.name_prefix)
-    dispatch(ep, make_command_body())
-    fake_api.pods[(settings.namespace, pod_name)]["metadata"]["labels"][
-        "globus-compute.io/uid"
-    ] = "99999"
-
-    ep._poll_backend()
-
-    assert (settings.namespace, pod_name) in fake_api.pods
-    assert (settings.namespace, secret_name) in fake_api.secrets
-    assert ep._managed == {}
-    assert ep._ep_name_keys == {}
-    assert key not in ep._cached_intents
     assert notices == []
 
 
@@ -1295,8 +1166,6 @@ def test_revive_failure_sends_failure_notice(endpoint_factory, notices):
         [
             PodEvent(
                 key=key,
-                pod_name=key.pod_name(ep._config.kubernetes.name_prefix),
-                secret_name=key.secret_name(ep._config.kubernetes.name_prefix),
                 state=PodState.SUCCEEDED,
                 exit_code=0,
                 reason="Completed",
@@ -1307,46 +1176,10 @@ def test_revive_failure_sends_failure_notice(endpoint_factory, notices):
     ep._poll_backend()
 
     assert ep._managed == {}
-    assert ep._ep_name_keys == {}
     assert len(ep._controller.start_calls) == 2
     assert len(notices) == 1
     assert notices[0][0] == amqp_creds
     assert "restart" in (notices[0][1] or "").lower()
-
-
-def test_terminal_event_for_unmanaged_owned_pod_is_cleaned_up(
-    endpoint_factory, notices
-):
-    ep = endpoint_factory()
-    key = ResourceKey(
-        parent_endpoint_id=ep._endpoint_uuid_str,
-        globus_identity=IDENTITY_A,
-        uid=POD_UID_A,
-        gid=POD_GID_A,
-        endpoint_uuid=str(uuid.UUID(int=777)),
-        ep_name="orphan",
-    )
-    event = PodEvent(
-        key=key,
-        pod_name=key.pod_name(ep._config.kubernetes.name_prefix),
-        secret_name=key.secret_name(ep._config.kubernetes.name_prefix),
-        state=PodState.SUCCEEDED,
-        exit_code=0,
-    )
-    ep._handle_pod_event(event)
-    assert ep._controller.stop_calls == [(key, True)]
-
-    ep._controller.stop_calls.clear()
-    event = PodEvent(
-        key=key,
-        pod_name=event.pod_name,
-        secret_name=event.secret_name,
-        state=PodState.SUCCEEDED,
-        exit_code=0,
-        owned=False,
-    )
-    ep._handle_pod_event(event)
-    assert ep._controller.stop_calls == []
 
 
 def test_request_shutdown_sets_stop_flag(endpoint_factory):
@@ -1407,42 +1240,9 @@ def test_start_event_loop_cleanup_deletes_resources_and_stops_threads(
         fake_api.secrets
     )
     assert ep._managed == {}
-    assert ep._ep_name_keys == {}
-    assert ep._ep_name_identities == {}
     assert ep._cached_intents == {}
     messages = [unpack(m) for m in ep._heartbeat_publisher.messages]
     assert any(m.global_state.get("heartbeat_period") == 0 for m in messages)
-
-
-def test_cross_identity_endpoint_name_reuse_rejected_after_exit(
-    endpoint_factory, notices, caplog
-):
-    ep = endpoint_factory()
-    dispatch(ep, make_command_body())
-    key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
-    ep._handle_pod_event(
-        PodEvent(
-            key=key,
-            pod_name=key.pod_name(settings.name_prefix),
-            secret_name=key.secret_name(settings.name_prefix),
-            state=PodState.SUCCEEDED,
-            exit_code=0,
-        )
-    )
-    assert ep._managed == {}
-
-    second_body = make_command_body(
-        identity_set=[{"sub": IDENTITY_B}],
-        effective_identity=IDENTITY_B,
-    )
-    with caplog.at_level("ERROR"):
-        dispatch(ep, second_body)
-
-    assert len(ep._controller.start_calls) == 1
-    assert ep._managed == {}
-    assert len(notices) == 1
-    assert "already bound" in caplog.text
 
 
 def test_same_identity_endpoint_name_reuse_after_exit_allowed(
@@ -1453,12 +1253,9 @@ def test_same_identity_endpoint_name_reuse_after_exit_allowed(
     uep_uuid_2 = str(uuid.UUID(int=778))
     dispatch(ep, make_command_body(kwargs=make_start_kwargs(uep_uuid=uep_uuid_1)))
     first_key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
     ep._handle_pod_event(
         PodEvent(
             key=first_key,
-            pod_name=first_key.pod_name(settings.name_prefix),
-            secret_name=first_key.secret_name(settings.name_prefix),
             state=PodState.SUCCEEDED,
             exit_code=0,
         )
@@ -1469,32 +1266,6 @@ def test_same_identity_endpoint_name_reuse_after_exit_allowed(
     assert len(ep._controller.start_calls) == 2
     assert len(ep._managed) == 1
     assert next(iter(ep._managed)).endpoint_uuid == uep_uuid_2
-    assert ep._ep_name_identities == {"alice-ep": IDENTITY_A}
-    assert notices == []
-
-
-def test_foreign_clean_exit_event_does_not_revive(endpoint_factory, notices):
-    ep = endpoint_factory()
-    dispatch(ep, make_command_body())
-    key = next(iter(ep._managed))
-    dispatch(ep, make_command_body(kwargs=make_start_kwargs(tag="cached")))
-    assert key in ep._cached_intents
-    settings = ep._config.kubernetes
-
-    ep._handle_pod_event(
-        PodEvent(
-            key=key,
-            pod_name=key.pod_name(settings.name_prefix),
-            secret_name=key.secret_name(settings.name_prefix),
-            state=PodState.SUCCEEDED,
-            exit_code=0,
-            owned=False,
-        )
-    )
-
-    assert len(ep._controller.start_calls) == 1
-    assert ep._managed == {}
-    assert key not in ep._cached_intents
     assert notices == []
 
 
@@ -1540,23 +1311,6 @@ def test_unexpected_identity_mapper_error_sends_notice(
     assert len(notices) == 1
     assert notices[0][0] == body["kwargs"]["amqp_creds"]
     assert "Unhandled error" in (notices[0][1] or "")
-
-
-def test_shutdown_tolerates_controller_stop_errors(
-    endpoint_factory, notices, reset_signals
-):
-    ep = endpoint_factory()
-    dispatch(ep, make_command_body())
-    ep._controller.stop_error = RuntimeError("delete failed")
-    ep._event_loop = lambda: ep.request_shutdown()
-
-    ep.start()
-
-    assert ep._managed == {}
-    assert ep._ep_name_keys == {}
-    assert ep._ep_name_identities == {}
-    assert ep._controller.delete_all_calls == [True]
-    assert ep._heartbeat_publisher.stopped
 
 
 def test_image_pull_secrets_are_applied_only_from_admin_settings(

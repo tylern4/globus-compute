@@ -36,6 +36,7 @@ spec:
           # Pin this separately from the user endpoint image in config.yaml.
           image: globus/compute-endpoint:REPLACE_TAG
           imagePullPolicy: IfNotPresent
+          command: ["globus-compute-endpoint"]
           args: ["start", "example", "--log-to-console"]
           env:
             - name: GLOBUS_COMPUTE_CLIENT_ID
@@ -64,11 +65,27 @@ spec:
           volumeMounts:
             - name: home
               mountPath: /home/compute
-            - name: config
-              mountPath: /home/compute/.globus_compute/example
-              readOnly: true
             - name: tmp
               mountPath: /tmp
+      initContainers:
+        - name: initialize-config
+          image: globus/compute-endpoint:REPLACE_TAG
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              mkdir -p /home/compute/.globus_compute/example
+              cp /etc/globus-compute/config/* /home/compute/.globus_compute/example/
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: home
+              mountPath: /home/compute
+            - name: config
+              mountPath: /etc/globus-compute/config
+              readOnly: true
       volumes:
         - name: home
           emptyDir: {}

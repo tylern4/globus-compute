@@ -16,17 +16,25 @@ def test_bootstrap_replaces_process_with_endpoint_stdin_and_env(tmp_path):
     bootstrap_path = tmp_path / "bootstrap.json"
     bootstrap_path.write_text(json.dumps(data), encoding="utf-8")
     bootstrap_path.chmod(0o400)
+    home_path = tmp_path / "home"
+    home_path.mkdir()
+    endpoint_dir = home_path / ".globus_compute" / "test-endpoint"
 
     saved_stdin = os.dup(0)
     try:
         with (
-            mock.patch.dict(os.environ, {"GLOBUS_COMPUTE_ENDPOINT_NAME": "old-name"}),
+            mock.patch.dict(
+                os.environ,
+                {"GLOBUS_COMPUTE_ENDPOINT_NAME": "old-name", "HOME": str(home_path)},
+            ),
             mock.patch.object(pod_bootstrap, "BOOTSTRAP_PATH", str(bootstrap_path)),
             mock.patch.object(pod_bootstrap.os, "execvpe") as mock_exec,
         ):
             result = pod_bootstrap.main(["--endpoint-name", "test-endpoint"])
 
             assert result is None
+            assert endpoint_dir.is_dir()
+            assert endpoint_dir.stat().st_mode & 0o777 == 0o700
             mock_exec.assert_called_once()
             args, kwargs = mock_exec.call_args
             assert args == ("globus-compute-endpoint",)

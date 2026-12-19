@@ -9,8 +9,8 @@ data:
   config.yaml: |
     display_name: Kubernetes users
     endpoint_manager: kubernetes
-    email: admin@example.org
-    identity_mapping_config_path: /home/compute/.globus_compute/example/identity_mapping_config.json
+    email: replace-contact-email
+    identity_mapping_config_path: /etc/globus-compute/config/identity_mapping_config.json
     kubernetes:
       # Keep this equal to the dedicated manager namespace.
       namespace: replace-namespace

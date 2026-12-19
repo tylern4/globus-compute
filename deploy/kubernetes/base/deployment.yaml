@@ -37,8 +37,10 @@ spec:
           image: globus/compute-endpoint:REPLACE_TAG
           imagePullPolicy: IfNotPresent
           command: ["globus-compute-endpoint"]
-          args: ["start", "example", "--log-to-console"]
+          args: ["start", "$(ENDPOINT_NAME)", "--log-to-console"]
           env:
+            - name: ENDPOINT_NAME
+              value: replace-endpoint-name
             - name: GLOBUS_COMPUTE_CLIENT_ID
               valueFrom:
                 secretKeyRef:
@@ -67,14 +69,21 @@ spec:
               mountPath: /home/compute
             - name: tmp
               mountPath: /tmp
+            - name: config
+              mountPath: /etc/globus-compute/config
+              readOnly: true
       initContainers:
         - name: initialize-config
           image: globus/compute-endpoint:REPLACE_TAG
           command: ["/bin/sh", "-ec"]
           args:
             - |
-              mkdir -p /home/compute/.globus_compute/example
-              cp /etc/globus-compute/config/* /home/compute/.globus_compute/example/
+              endpoint_dir="/home/compute/.globus_compute/${ENDPOINT_NAME}"
+              mkdir -p "$endpoint_dir"
+              cp /etc/globus-compute/config/* "$endpoint_dir/"
+          env:
+            - name: ENDPOINT_NAME
+              value: replace-endpoint-name
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

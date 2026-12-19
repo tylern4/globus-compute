@@ -375,6 +375,98 @@ def test_start_endpoint_existing_ep(
     mock_cep.start.assert_called_once()
 
 
+def test_default_endpoint_class_does_not_import_kubernetes(mocker):
+    import_module = mocker.patch(f"{_MOCK_BASE}importlib.import_module")
+
+    endpoint_class = cli._get_core_endpoint_class(CoreEndpointConfig())
+
+    assert endpoint_class is cli.CoreEndpoint
+    import_module.assert_not_called()
+
+
+def test_kubernetes_endpoint_import_failure_has_install_hint(mocker):
+    config = CoreEndpointConfig()
+    config.endpoint_manager = "kubernetes"
+    mocker.patch(
+        f"{_MOCK_BASE}importlib.import_module",
+        side_effect=ModuleNotFoundError("No module named 'kubernetes'"),
+    )
+
+    with pytest.raises(ClickException) as exc_info:
+        cli._get_core_endpoint_class(config)
+
+    assert "globus-compute-endpoint[kubernetes]" in str(exc_info.value)
+
+
+def test_posix_start_requires_multi_user_support(
+    mocker,
+    mock_command_ensure,
+    make_core_endpoint_dir,
+    mock_client,
+):
+    ep_dir = make_core_endpoint_dir()
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", False)
+
+    with pytest.raises(ClickException, match="multi-user endpoints are not supported"):
+        cli._start_core_endpoint(ep_dir=ep_dir, endpoint_uuid=None)
+
+    mock_client.register_endpoint.assert_not_called()
+
+
+def test_kubernetes_start_skips_posix_guard_and_uses_backend(
+    mocker,
+    mock_command_ensure,
+    make_core_endpoint_dir,
+    mock_client,
+    mock_cep,
+):
+    ep_dir = make_core_endpoint_dir()
+    config = CoreEndpointConfig(email="admin@example.com")
+    config.endpoint_manager = "kubernetes"
+    mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", False)
+    kubernetes_endpoint = mocker.Mock()
+    kubernetes_endpoint.return_value = kubernetes_endpoint
+    import_module = mocker.patch(
+        f"{_MOCK_BASE}importlib.import_module",
+        return_value=mocker.Mock(KubernetesEndpoint=kubernetes_endpoint),
+    )
+
+    cli._start_core_endpoint(ep_dir=ep_dir, endpoint_uuid=None)
+
+    import_module.assert_called_once_with(
+        "globus_compute_endpoint.endpoint.kubernetes_endpoint"
+    )
+    kubernetes_endpoint.assert_called_once()
+    kubernetes_endpoint.start.assert_called_once()
+    mock_cep.assert_not_called()
+
+
+@pytest.mark.parametrize("privileged", (False, True))
+def test_kubernetes_start_requires_email(
+    mocker,
+    mock_command_ensure,
+    make_core_endpoint_dir,
+    mock_client,
+    privileged,
+):
+    ep_dir = make_core_endpoint_dir()
+    config = CoreEndpointConfig()
+    config.endpoint_manager = "kubernetes"
+    mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
+    mocker.patch(f"{_MOCK_BASE}is_privileged", return_value=privileged)
+    mocker.patch(
+        f"{_MOCK_BASE}importlib.import_module",
+        return_value=mocker.Mock(KubernetesEndpoint=mocker.Mock()),
+    )
+
+    with pytest.raises(ClickException, match="require a contact email"):
+        cli._start_core_endpoint(ep_dir=ep_dir, endpoint_uuid=None)
+
+    mock_client.register_endpoint.assert_not_called()
+
+
 @pytest.mark.parametrize("detach", (False, True))
 def test_start_endpoint_already_running(
     mock_command_ensure,
@@ -503,6 +595,42 @@ def test_start_user_ep_reads_stdin(
     assert reg_info == s_ep_k["cred_fn"]()["amqp_creds"]
     assert ep_info == s_ep_k["ep_info"]
     assert audit_fd == s_ep_k["audit_fd"]
+
+
+def test_start_user_ep_forwards_cred_path(
+    mocker,
+    run_line,
+    mock_ep,
+    mock_load_config_yaml,
+    make_endpoint_dir,
+    ep_name,
+):
+    reg_info = {"endpoint_id": str(uuid.uuid4())}
+    cred_path = "/run/compute/credentials"
+    enckey = "encryption-key"
+    make_credential_provider = mocker.patch(
+        f"{_MOCK_BASE}make_credential_provider",
+        return_value=lambda: {"amqp_creds": reg_info},
+    )
+    mock_sys = mocker.patch(f"{_MOCK_BASE}sys")
+    mock_sys.stdin.closed = False
+    mock_sys.stdin.isatty.return_value = False
+    mock_sys.stdin.read.return_value = json.dumps(
+        {
+            "amqp_creds": reg_info,
+            "config": "engine config",
+            "ep_info": {},
+            "enckey": enckey,
+            "cred_path": cred_path,
+        }
+    )
+    make_endpoint_dir()
+
+    run_line(f"_start-user-endpoint {ep_name}")
+
+    make_credential_provider.assert_called_once_with(
+        None, enckey, reg_info, cred_path=cred_path
+    )
 
 
 @pytest.mark.parametrize("fn_count", range(-1, 5))
@@ -755,6 +883,20 @@ def test__do_register_endpoint_sends_data_during_registration(
     assert k["public"] is mock_conf.public
     assert k["multi_user"] is privs
     assert k["metadata"]["endpoint_config"] == mock_conf.source_content
+
+
+def test__do_register_endpoint_kubernetes_is_multi_user_without_privileges(
+    mocker, make_core_endpoint_dir, mock_client, ep_uuid
+):
+    conf_dir = make_core_endpoint_dir()
+    config = CoreEndpointConfig()
+    config.endpoint_manager = "kubernetes"
+    mocker.patch(f"{_MOCK_BASE}is_privileged", return_value=False)
+
+    cli._do_register_endpoint(conf_dir, config, ep_uuid)
+
+    _, kwargs = mock_client.register_endpoint.call_args
+    assert kwargs["multi_user"] is True
 
 
 def test__do_register_endpoint_handles_network_error_scriptably(

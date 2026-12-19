@@ -571,9 +571,14 @@ class Endpoint:
                 msg = f"\n    {msg}\n"
             print(msg, file=ostream)
 
+        try:
+            posix_username = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            posix_username = f"poduser-{os.getuid()}"
+
         now_tz = datetime.now().astimezone()
         ep_info.update(
-            posix_username=pwd.getpwuid(os.getuid()).pw_name,
+            posix_username=posix_username,
             posix_uid=os.getuid(),
             posix_gid=os.getgid(),
             posix_groups=os.getgroups(),

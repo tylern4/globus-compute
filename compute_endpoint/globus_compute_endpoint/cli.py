@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import contextlib
 import gc
+import importlib
 import json
 import logging
 import os
@@ -33,6 +34,7 @@ from globus_compute_endpoint.endpoint.config import (
 )
 from globus_compute_endpoint.endpoint.config.utils import (
     get_config,
+    get_endpoint_manager,
     load_config_yaml,
     load_user_config_schema,
     load_user_config_template,
@@ -801,9 +803,28 @@ class _SendMessageOnErrorExit(contextlib.AbstractContextManager):
                     print(msg, file=out)
 
 
+def _get_core_endpoint_class(ep_config: CoreEndpointConfig):
+    if get_endpoint_manager(ep_config) == "posix":
+        return CoreEndpoint
+
+    try:
+        kubernetes_endpoint = importlib.import_module(
+            "globus_compute_endpoint.endpoint.kubernetes_endpoint"
+        )
+        return kubernetes_endpoint.KubernetesEndpoint
+    except ImportError as err:
+        raise ClickException(
+            "Unable to load Kubernetes endpoint support. Install the optional "
+            "dependencies with `pip install 'globus-compute-endpoint[kubernetes]'`."
+        ) from err
+
+
 def _do_register_endpoint(
     ep_dir: pathlib.Path, ep_config: CoreEndpointConfig, ep_uuid: str | None
 ) -> dict:
+    multi_user = (
+        True if get_endpoint_manager(ep_config) == "kubernetes" else is_privileged()
+    )
     gcc = Client(
         local_compute_services=ep_config.local_compute_services,
         environment=ep_config.environment,
@@ -816,7 +837,7 @@ def _do_register_endpoint(
             endpoint_id=ep_uuid or Endpoint.get_endpoint_id(ep_dir),
             metadata=CoreEndpoint.get_metadata(ep_dir, ep_config),
             public=ep_config.public,
-            multi_user=is_privileged(),
+            multi_user=multi_user,
             display_name=ep_config.display_name,
             allowed_functions=ep_config.allowed_functions,
             auth_policy=ep_config.authentication_policy,
@@ -864,9 +885,6 @@ def _start_core_endpoint(
     ep_dir: pathlib.Path,
     endpoint_uuid: str | None,
 ):
-    if not _has_multi_user:
-        raise ClickException("multi-user endpoints are not supported on this system")
-
     os.umask(0o077)
     state = CommandState.ensure()
     if ep_dir.is_dir():
@@ -915,12 +933,22 @@ def _start_core_endpoint(
                 " endpoint will not start. (Hint: move the `engine` block to"
                 " `user_config_template.yaml.j2`)"
             )
-        elif not ep_config.email and is_privileged():
+
+        endpoint_manager = get_endpoint_manager(ep_config)
+        if endpoint_manager == "posix" and not _has_multi_user:
             raise ClickException(
-                f"Multi-user endpoints require a contact email"
+                "multi-user endpoints are not supported on this system"
+            )
+
+        if not ep_config.email and (
+            endpoint_manager == "kubernetes" or is_privileged()
+        ):
+            raise ClickException(
+                "Multi-user endpoints require a contact email"
                 " address.  (Hint: add an `email` field to config.yaml)"
             )
 
+        endpoint_class = _get_core_endpoint_class(ep_config)
         reg_info = _do_register_endpoint(ep_dir, ep_config, endpoint_uuid)
         error_exit_ctx.reg_info = reg_info
 
@@ -949,7 +977,7 @@ def _start_core_endpoint(
         pid_path = Endpoint.pid_path(ep_dir)
         stk.enter_context(_pidfile(pid_path, ep_config.heartbeat_period * 3))
 
-        cep = CoreEndpoint(ep_dir, endpoint_uuid, ep_config, reg_info)
+        cep = endpoint_class(ep_dir, endpoint_uuid, ep_config, reg_info)
         cep.start()
 
 
@@ -988,6 +1016,7 @@ def _start_user_endpoint(
         fn_allow_list = stdin_data.get("allowed_functions", _no_fn_list_canary)
 
         cred_fd: int = stdin_data.get("mem_fd")
+        cred_path: str | None = stdin_data.get("cred_path")
         enckey: str = stdin_data.get("enckey")
         reg_info: dict | None = stdin_data.get("amqp_creds")
 
@@ -1044,7 +1073,9 @@ def _start_user_endpoint(
         pid_path = Endpoint.pid_path(ep_dir)
         stk.enter_context(_pidfile(pid_path, ep_config.heartbeat_period * 3))
 
-        cred_fn = make_credential_provider(cred_fd, enckey, reg_info)
+        cred_fn = make_credential_provider(
+            cred_fd, enckey, reg_info, cred_path=cred_path
+        )
         get_cli_endpoint(ep_config).start_endpoint(
             endpoint_dir=ep_dir,
             endpoint_uuid=endpoint_uuid,

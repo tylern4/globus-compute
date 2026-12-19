@@ -298,7 +298,11 @@ def user_input_select(prompt: str, options: list[str]) -> str | None:
 
 
 def make_credential_provider(
-    cred_fd: int | None, key: str | bytes | None, reg_info: dict | None = None
+    cred_fd: int | None,
+    key: str | bytes | None,
+    reg_info: dict | None = None,
+    *,
+    cred_path: str | _os.PathLike | None = None,
 ) -> t.Callable[[], dict[str, dict]]:
     """
     Dynamically query a credential source.
@@ -307,9 +311,46 @@ def make_credential_provider(
     encapsulated in the SDK by `Client.register_endpoint()`.  It currently contains
     connection information for the task, result, and heartbeat queues.
     """
+    if cred_path is not None:
+        if cred_fd is not None or reg_info is not None:
+            raise ValueError(
+                "Credential path cannot be combined with a file descriptor or"
+                " static registration information"
+            )
+        if not key:
+            raise ValueError("Missing required encryption key")
+
+        from cryptography.fernet import Fernet
+
+        _cred_path = _os.fspath(cred_path)
+        del cred_fd, cred_path, reg_info
+
+        def _credential_provider() -> dict:
+            try_count = 1
+            while True:
+                try:
+                    with open(_cred_path, "rb") as cred_f:
+                        dyn_data_b = cred_f.read()
+
+                    enc = Fernet(key)
+                    creds = json.loads(enc.decrypt(dyn_data_b))
+                    if not creds:
+                        raise ValueError("Credentials empty or not written")
+                    return creds
+                except Exception as exc:
+                    if try_count < 1:
+                        raise
+                    # A projected Secret may be between updates. Reopen the path
+                    # once after a short delay rather than retaining an open file.
+                    try_count -= 1
+                    exc_type = type(exc).__name__
+                    msg = f"Failed to collect credentials from file: ({exc_type})"
+                    print(msg, file=sys.stderr, flush=True)
+                    time.sleep(1)
+
     # The non-"else" branches are only required so long as we support pre-"credential
     # refreshing" CEPs.  The clock starts ticking from Sep, 2026.
-    if cred_fd is None:
+    elif cred_fd is None:
         if reg_info is None:
             raise KeyError("No credential info provided")
 

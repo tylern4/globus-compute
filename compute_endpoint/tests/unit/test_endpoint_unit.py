@@ -412,6 +412,21 @@ def test_start_endpoint_populates_ep_static_info(
     assert found["config_raw"] == ep_conf.source_content
 
 
+def test_start_endpoint_uses_fallback_when_nss_has_no_uid(
+    mock_print, mock_ep_data, mock_reg_info, ep_uuid, monkeypatch
+):
+    ep, ep_dir, log_to_console, ep_conf = mock_ep_data
+    ep_args = (ep_dir, ep_uuid, ep_conf, log_to_console)
+    monkeypatch.setattr("pwd.getpwuid", mock.Mock(side_effect=KeyError(os.getuid())))
+
+    with mock.patch(f"{_mock_base}Endpoint.start_interchange") as mock_launch:
+        ep.start_endpoint(*ep_args, cred_fn=lambda: mock_reg_info, ep_info={})
+
+    mock_launch.assert_called_once()
+    (*_, found, _audit_fd), _ = mock_launch.call_args
+    assert found["posix_username"] == f"poduser-{os.getuid()}"
+
+
 def test_delete_endpoint_network_error(
     mock_log, mock_gcc, mock_get_client, mock_ep_data, ep_uuid
 ):

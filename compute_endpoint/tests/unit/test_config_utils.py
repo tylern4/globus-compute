@@ -208,6 +208,63 @@ def test_load_manager_endpoint_config_full(get_random_of_datatype):
     assert isinstance(conf, CoreEndpointConfig)
 
 
+@pytest.mark.parametrize("endpoint_manager", (None, "posix"))
+def test_posix_selection_does_not_import_kubernetes(mocker, endpoint_manager):
+    import_module = mocker.patch(
+        "globus_compute_endpoint.endpoint.config.utils.importlib.import_module"
+    )
+    config = {}
+    if endpoint_manager is not None:
+        config["endpoint_manager"] = endpoint_manager
+
+    conf = load_config_yaml(yaml.safe_dump(config))
+
+    assert type(conf) is CoreEndpointConfig
+    import_module.assert_not_called()
+
+
+def test_kubernetes_selection_lazily_loads_config(mocker):
+    class FakeKubernetesEndpointConfig(CoreEndpointConfig):
+        endpoint_manager = "kubernetes"
+
+    kubernetes_config = mock.Mock(KubernetesEndpointConfig=FakeKubernetesEndpointConfig)
+    import_module = mocker.patch(
+        "globus_compute_endpoint.endpoint.config.utils.importlib.import_module",
+        return_value=kubernetes_config,
+    )
+
+    conf = load_config_yaml("endpoint_manager: kubernetes")
+
+    assert type(conf) is FakeKubernetesEndpointConfig
+    assert conf.endpoint_manager == "kubernetes"
+    import_module.assert_called_once_with(
+        "globus_compute_endpoint.endpoint.kubernetes_backend.config"
+    )
+
+
+def test_kubernetes_config_import_failure_has_install_hint(mocker):
+    mocker.patch(
+        "globus_compute_endpoint.endpoint.config.utils.importlib.import_module",
+        side_effect=ModuleNotFoundError("No module named 'kubernetes'"),
+    )
+
+    with pytest.raises(ClickException) as exc_info:
+        load_config_yaml("endpoint_manager: kubernetes")
+
+    assert "globus-compute-endpoint[kubernetes]" in str(exc_info.value)
+
+
+def test_invalid_endpoint_manager_rejected_without_backend_import(mocker):
+    import_module = mocker.patch(
+        "globus_compute_endpoint.endpoint.config.utils.importlib.import_module"
+    )
+
+    with pytest.raises(ClickException, match="Unsupported endpoint_manager"):
+        load_config_yaml("endpoint_manager: unsupported")
+
+    import_module.assert_not_called()
+
+
 def test_load_config_yaml_shutdowns_engine_on_user_config_error(
     mock_build_instance, mock_user_cfg, mock_engine
 ):

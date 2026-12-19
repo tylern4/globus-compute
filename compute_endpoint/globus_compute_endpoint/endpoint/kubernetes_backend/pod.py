@@ -224,16 +224,16 @@ def build_pod_manifest(
 
 
 def _metadata_identity_matches(
-    resource: t.Any, key: ResourceKey, settings: KubernetesSettings, expected_name: str
+    resource: dict, key: ResourceKey, settings: KubernetesSettings, expected_name: str
 ) -> bool:
-    metadata = _get(resource, "metadata")
+    metadata = resource.get("metadata")
     if metadata is None:
         return False
-    if _get(metadata, "name") != expected_name:
+    if metadata.get("name") != expected_name:
         return False
-    if _get(metadata, "namespace") != settings.namespace:
+    if metadata.get("namespace") != settings.namespace:
         return False
-    labels = _get(metadata, "labels") or {}
+    labels = metadata.get("labels") or {}
     expected = key.labels(settings.name_prefix)
     for label, value in expected.items():
         if labels.get(label) != value:
@@ -242,7 +242,7 @@ def _metadata_identity_matches(
 
 
 def pod_identity_matches(
-    pod: t.Any, key: ResourceKey, settings: KubernetesSettings
+    pod: dict, key: ResourceKey, settings: KubernetesSettings
 ) -> bool:
     """Return True only when an existing Pod carries the exact binding metadata.
 
@@ -256,18 +256,12 @@ def pod_identity_matches(
 
 
 def secret_identity_matches(
-    secret: t.Any, key: ResourceKey, settings: KubernetesSettings
+    secret: dict, key: ResourceKey, settings: KubernetesSettings
 ) -> bool:
     if not _metadata_identity_matches(
         secret, key, settings, key.secret_name(settings.name_prefix)
     ):
         return False
-    metadata = _get(secret, "metadata")
-    labels = _get(metadata, "labels") or {}
+    metadata = secret["metadata"]
+    labels = metadata.get("labels") or {}
     return labels.get(SECRET_PURPOSE_LABEL) == SECRET_PURPOSE_VALUE
-
-
-def _get(obj: t.Any, name: str) -> t.Any:
-    if isinstance(obj, dict):
-        return obj.get(name)
-    return getattr(obj, name, None)

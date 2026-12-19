@@ -41,63 +41,6 @@ from .records import (
 log = logging.getLogger(__name__)
 
 
-def _get(obj: t.Any, name: str) -> t.Any:
-    if isinstance(obj, dict):
-        return obj.get(name)
-    return getattr(obj, name, None)
-
-
-def _get_any(obj: t.Any, *names: str) -> t.Any:
-    """Read the first matching key/attribute across API camel and Python snake case."""
-    if obj is None:
-        return None
-    if isinstance(obj, dict):
-        for name in names:
-            if name in obj:
-                return obj[name]
-        return None
-    for name in names:
-        if hasattr(obj, name):
-            return getattr(obj, name)
-    return None
-
-
-def _env_matches(actual: t.Any, expected: list[dict]) -> bool:
-    if not isinstance(actual, list) or len(actual) != len(expected):
-        return False
-    for got, want in zip(actual, expected):
-        if _get_any(got, "name") != want["name"]:
-            return False
-        if _get_any(got, "value") != want["value"]:
-            return False
-        if _get_any(got, "valueFrom", "value_from") is not None:
-            return False
-    return True
-
-
-def _resource_version(resource: t.Any) -> t.Any:
-    metadata = _get(resource, "metadata")
-    return _get_any(metadata, "resourceVersion", "resource_version")
-
-
-def _status_code(exc: BaseException) -> int | None:
-    status = getattr(exc, "status", None)
-    if isinstance(status, int):
-        return status
-    code = getattr(exc, "code", None)
-    if isinstance(code, int):
-        return code
-    return None
-
-
-def _is_not_found(exc: BaseException) -> bool:
-    return _status_code(exc) == 404
-
-
-def _is_conflict(exc: BaseException) -> bool:
-    return _status_code(exc) == 409
-
-
 @dataclass
 class _ManagedInfo:
     key: ResourceKey
@@ -434,7 +377,7 @@ class KubernetesPodController:
             )
             return True
         except Exception as e:
-            if not _is_conflict(e):
+            if getattr(e, "status", None) != 409:
                 raise self._api_error("create Secret", e) from e
             existing = self._read_secret(key)
             if existing is None:
@@ -451,13 +394,11 @@ class KubernetesPodController:
         self._replace_secret(manifest, key, existing)
         return False
 
-    def _replace_secret(
-        self, manifest: dict, key: ResourceKey, existing: t.Any
-    ) -> None:
+    def _replace_secret(self, manifest: dict, key: ResourceKey, existing: dict) -> None:
         api = self._core_api
         body = dict(manifest)
         metadata = dict(body.get("metadata") or {})
-        resource_version = _resource_version(existing)
+        resource_version = existing["metadata"].get("resource_version")
         if resource_version:
             metadata["resourceVersion"] = resource_version
         body["metadata"] = metadata
@@ -473,38 +414,38 @@ class KubernetesPodController:
                 return
             except Exception as e:
                 last_exc = e
-                if not _is_conflict(e) or attempt:
+                if getattr(e, "status", None) != 409 or attempt:
                     break
                 # A resourceVersion race: re-read and try once more.
                 existing = self._read_secret(key)
                 if existing is None:
                     break
                 self._verify_secret(existing, key)
-                resource_version = _resource_version(existing)
+                resource_version = existing["metadata"].get("resource_version")
                 if resource_version:
                     body["metadata"]["resourceVersion"] = resource_version
         assert last_exc is not None
         raise self._api_error("replace Secret", last_exc) from last_exc
 
-    def _read_secret(self, key: ResourceKey) -> t.Any | None:
+    def _read_secret(self, key: ResourceKey) -> dict | None:
         api = self._core_api
         try:
-            return api.read_namespaced_secret(
+            secret = api.read_namespaced_secret(
                 name=key.secret_name(self.settings.name_prefix),
                 namespace=self.settings.namespace,
             )
+            return secret.to_dict()
         except Exception as e:
-            if _is_not_found(e):
+            if getattr(e, "status", None) == 404:
                 return None
             raise self._api_error("read Secret", e) from e
 
-    def _verify_secret(self, secret: t.Any, key: ResourceKey) -> None:
+    def _verify_secret(self, secret: dict, key: ResourceKey) -> None:
         if not secret_identity_matches(secret, key, self.settings):
             raise KubernetesOwnershipError(
                 "Existing Secret does not match the managed binding"
             )
-        secret_type = _get(secret, "type")
-        if secret_type not in (None, "Opaque"):
+        if secret.get("type") not in (None, "Opaque"):
             raise KubernetesOwnershipError("Existing Secret has an unexpected type")
 
     def _delete_secret(
@@ -524,7 +465,7 @@ class KubernetesPodController:
                 return
             raise
         except Exception as e:
-            if _is_not_found(e):
+            if getattr(e, "status", None) == 404:
                 return
             wrapped = self._api_error("delete Secret", e)
             if tolerate_errors:
@@ -549,7 +490,7 @@ class KubernetesPodController:
                 body=manifest,
             )
         except Exception as e:
-            if not _is_conflict(e):
+            if getattr(e, "status", None) != 409:
                 raise self._api_error("create Pod", e) from e
             existing = self._read_pod(key)
             if existing is None:
@@ -566,170 +507,139 @@ class KubernetesPodController:
                 " controller instance; refusing seamless adoption"
             ) from e
 
-    def _read_pod(self, key: ResourceKey) -> t.Any | None:
+    def _read_pod(self, key: ResourceKey) -> dict | None:
         api = self._core_api
         try:
-            return api.read_namespaced_pod(
+            pod = api.read_namespaced_pod(
                 name=key.pod_name(self.settings.name_prefix),
                 namespace=self.settings.namespace,
             )
+            return pod.to_dict()
         except Exception as e:
-            if _is_not_found(e):
+            if getattr(e, "status", None) == 404:
                 return None
             raise self._api_error("read Pod", e) from e
 
     def _pod_is_owned(
         self,
-        pod: t.Any,
+        pod: dict,
         key: ResourceKey,
         supplemental_groups: tuple[int, ...] | None = None,
     ) -> bool:
         if not pod_identity_matches(pod, key, self.settings):
             return False
 
-        metadata = _get(pod, "metadata")
-        if _get_any(metadata, "name") != key.pod_name(self.settings.name_prefix):
+        metadata = pod.get("metadata") or {}
+        if metadata.get("name") != key.pod_name(self.settings.name_prefix):
             return False
-        if _get_any(metadata, "namespace") != self.settings.namespace:
+        if metadata.get("namespace") != self.settings.namespace:
             return False
 
-        spec = _get(pod, "spec")
+        spec = pod.get("spec")
         if spec is None:
             return False
-        if _get_any(spec, "restartPolicy", "restart_policy") != "Never":
+        if spec.get("restart_policy") != "Never":
             return False
-        actual_pull_secrets = (
-            _get_any(spec, "imagePullSecrets", "image_pull_secrets") or []
-        )
+        actual_pull_secrets = spec.get("image_pull_secrets") or []
         pull_secret_names: list[str] = []
         for ref in actual_pull_secrets:
-            name = _get_any(ref, "name")
+            name = ref.get("name")
             if not isinstance(name, str):
                 return False
             pull_secret_names.append(name)
         if pull_secret_names != list(self.settings.image_pull_secrets):
             return False
-        for camel, snake in (
-            ("automountServiceAccountToken", "automount_service_account_token"),
-            ("enableServiceLinks", "enable_service_links"),
-            ("shareProcessNamespace", "share_process_namespace"),
+        for field in (
+            "automount_service_account_token",
+            "enable_service_links",
+            "share_process_namespace",
         ):
-            if _get_any(spec, camel, snake) is not False:
+            if spec.get(field) is not False:
                 return False
-        for camel, snake in (
-            ("hostNetwork", "host_network"),
-            ("hostPID", "host_pid"),
-            ("hostIPC", "host_ipc"),
-        ):
-            if _get_any(spec, camel, snake) is True:
+        for field in ("host_network", "host_pid", "host_ipc"):
+            if spec.get(field) is True:
                 return False
-        for camel, snake in (
-            ("serviceAccountName", "service_account_name"),
-            ("serviceAccount", "service_account"),
-        ):
-            account = _get_any(spec, camel, snake)
-            if account not in (None, "", "default"):
+        for field in ("service_account_name", "service_account"):
+            if spec.get(field) not in (None, "", "default"):
                 return False
 
-        pod_security = _get_any(spec, "securityContext", "security_context")
+        pod_security = spec.get("security_context")
         if pod_security is None:
             return False
-        if _get_any(pod_security, "runAsUser", "run_as_user") != key.uid:
+        if pod_security.get("run_as_user") != key.uid:
             return False
-        if _get_any(pod_security, "runAsGroup", "run_as_group") != key.gid:
+        if pod_security.get("run_as_group") != key.gid:
             return False
-        if _get_any(pod_security, "runAsNonRoot", "run_as_non_root") is not True:
+        if pod_security.get("run_as_non_root") is not True:
             return False
-        if _get_any(pod_security, "fsGroup", "fs_group") != key.gid:
+        if pod_security.get("fs_group") != key.gid:
             return False
         if supplemental_groups is not None:
-            actual_groups = (
-                _get_any(pod_security, "supplementalGroups", "supplemental_groups")
-                or []
-            )
+            actual_groups = pod_security.get("supplemental_groups") or []
             if list(actual_groups) != list(supplemental_groups):
                 return False
-        pod_seccomp = _get_any(pod_security, "seccompProfile", "seccomp_profile")
-        if _get_any(pod_seccomp, "type") != "RuntimeDefault":
+        pod_seccomp = pod_security.get("seccomp_profile") or {}
+        if pod_seccomp.get("type") != "RuntimeDefault":
             return False
 
-        containers = _get_any(spec, "containers", "containers") or []
+        containers = spec.get("containers") or []
         if len(containers) != 1:
             return False
         container = containers[0]
-        if _get_any(container, "name") != CONTAINER_NAME:
+        if container.get("name") != CONTAINER_NAME:
             return False
-        if _get_any(container, "image") != self.settings.image:
+        if container.get("image") != self.settings.image:
             return False
-        if (
-            _get_any(container, "imagePullPolicy", "image_pull_policy")
-            != self.settings.image_pull_policy
-        ):
+        if container.get("image_pull_policy") != self.settings.image_pull_policy:
             return False
-        if list(_get_any(container, "command") or []) != pod_command(key.ep_name):
+        if list(container.get("command") or []) != pod_command(key.ep_name):
             return False
-        if _get_any(container, "args") not in (None, []):
+        if container.get("args") not in (None, []):
             return False
-        if _get_any(container, "workingDir", "working_dir") != self.settings.work_path:
+        if container.get("working_dir") != self.settings.work_path:
             return False
-        if not _env_matches(
-            _get_any(container, "env"), pod_environment(key, self.settings)
-        ):
+        expected_env = [
+            {**item, "value_from": None} for item in pod_environment(key, self.settings)
+        ]
+        if container.get("env") != expected_env:
             return False
-        if _get_any(container, "envFrom", "env_from") not in (None, []):
+        if container.get("env_from") not in (None, []):
             return False
-        if _get_any(container, "ports") not in (None, []):
+        if container.get("ports") not in (None, []):
             return False
-        container_security = _get_any(container, "securityContext", "security_context")
+        container_security = container.get("security_context")
         if container_security is None:
             return False
-        if _get_any(container_security, "runAsUser", "run_as_user") != key.uid:
+        if container_security.get("run_as_user") != key.uid:
             return False
-        if _get_any(container_security, "runAsGroup", "run_as_group") != key.gid:
+        if container_security.get("run_as_group") != key.gid:
             return False
-        if _get_any(container_security, "runAsNonRoot", "run_as_non_root") is not True:
+        if container_security.get("run_as_non_root") is not True:
             return False
-        if (
-            _get_any(
-                container_security,
-                "allowPrivilegeEscalation",
-                "allow_privilege_escalation",
-            )
-            is not False
-        ):
+        if container_security.get("allow_privilege_escalation") is not False:
             return False
-        if (
-            _get_any(
-                container_security,
-                "readOnlyRootFilesystem",
-                "read_only_root_filesystem",
-            )
-            is not True
-        ):
+        if container_security.get("read_only_root_filesystem") is not True:
             return False
-        if _get_any(container_security, "privileged", "privileged") is True:
+        if container_security.get("privileged") is True:
             return False
-        container_seccomp = _get_any(
-            container_security, "seccompProfile", "seccomp_profile"
-        )
-        if _get_any(container_seccomp, "type") != "RuntimeDefault":
+        container_seccomp = container_security.get("seccomp_profile") or {}
+        if container_seccomp.get("type") != "RuntimeDefault":
             return False
-        capabilities = _get_any(container_security, "capabilities", "capabilities")
+        capabilities = container_security.get("capabilities")
         if capabilities is None:
             return False
-        if _get_any(capabilities, "add") not in (None, []):
+        if capabilities.get("add") not in (None, []):
             return False
-        drop = _get_any(capabilities, "drop", "drop") or []
-        if list(drop) != ["ALL"]:
+        if list(capabilities.get("drop") or []) != ["ALL"]:
             return False
 
-        volumes = _get_any(spec, "volumes", "volumes") or []
-        volumes_by_name: dict[str, t.Any] = {}
+        volumes = spec.get("volumes") or []
+        volumes_by_name: dict[str, dict] = {}
         for volume in volumes:
-            name = _get_any(volume, "name")
+            name = volume.get("name")
             if not isinstance(name, str) or name in volumes_by_name:
                 return False
-            if _get_any(volume, "hostPath", "host_path") is not None:
+            if volume.get("host_path") is not None:
                 return False
             volumes_by_name[name] = volume
         if set(volumes_by_name) != {
@@ -739,37 +649,33 @@ class KubernetesPodController:
             TMP_VOLUME_NAME,
         }:
             return False
-        bootstrap_volume = volumes_by_name[BOOTSTRAP_VOLUME_NAME]
-        bootstrap_source = _get_any(bootstrap_volume, "secret")
+        bootstrap_source = volumes_by_name[BOOTSTRAP_VOLUME_NAME].get("secret")
         if bootstrap_source is None:
             return False
-        if _get_any(bootstrap_source, "secretName", "secret_name") != key.secret_name(
+        if bootstrap_source.get("secret_name") != key.secret_name(
             self.settings.name_prefix
         ):
             return False
-        if (
-            _get_any(bootstrap_source, "defaultMode", "default_mode")
-            != BOOTSTRAP_SECRET_MODE
-        ):
+        if bootstrap_source.get("default_mode") != BOOTSTRAP_SECRET_MODE:
             return False
-        if _get_any(bootstrap_source, "optional") is not False:
+        if bootstrap_source.get("optional") is not False:
             return False
         for name in (HOME_VOLUME_NAME, WORK_VOLUME_NAME, TMP_VOLUME_NAME):
             volume = volumes_by_name[name]
-            if _get_any(volume, "emptyDir", "empty_dir") is None:
+            if volume.get("empty_dir") is None:
                 return False
-            if _get_any(volume, "secret") is not None:
+            if volume.get("secret") is not None:
                 return False
 
-        volume_mounts = _get_any(container, "volumeMounts", "volume_mounts") or []
-        mounts_by_name: dict[str, t.Any] = {}
+        volume_mounts = container.get("volume_mounts") or []
+        mounts_by_name: dict[str, dict] = {}
         for mount in volume_mounts:
-            name = _get_any(mount, "name")
+            name = mount.get("name")
             if not isinstance(name, str) or name in mounts_by_name:
                 return False
-            if _get_any(mount, "subPath", "sub_path") not in (None, ""):
+            if mount.get("sub_path") not in (None, ""):
                 return False
-            if _get_any(mount, "subPathExpr", "sub_path_expr") not in (None, ""):
+            if mount.get("sub_path_expr") not in (None, ""):
                 return False
             mounts_by_name[name] = mount
         if set(mounts_by_name) != {
@@ -780,9 +686,9 @@ class KubernetesPodController:
         }:
             return False
         bootstrap_mount = mounts_by_name[BOOTSTRAP_VOLUME_NAME]
-        if _get_any(bootstrap_mount, "mountPath", "mount_path") != SECRET_MOUNT_PATH:
+        if bootstrap_mount.get("mount_path") != SECRET_MOUNT_PATH:
             return False
-        if _get_any(bootstrap_mount, "readOnly", "read_only") is not True:
+        if bootstrap_mount.get("read_only") is not True:
             return False
         expected_mounts = {
             HOME_VOLUME_NAME: self.settings.home_path,
@@ -791,15 +697,15 @@ class KubernetesPodController:
         }
         for name, expected_path in expected_mounts.items():
             mount = mounts_by_name[name]
-            if _get_any(mount, "mountPath", "mount_path") != expected_path:
+            if mount.get("mount_path") != expected_path:
                 return False
-            if _get_any(mount, "readOnly", "read_only") is True:
+            if mount.get("read_only") is True:
                 return False
         return True
 
     def _verify_pod(
         self,
-        pod: t.Any,
+        pod: dict,
         key: ResourceKey,
         supplemental_groups: tuple[int, ...] | None = None,
     ) -> None:
@@ -829,18 +735,18 @@ class KubernetesPodController:
         except KubernetesBackendError:
             raise
         except Exception as e:
-            if _is_not_found(e):
+            if getattr(e, "status", None) == 404:
                 return
             raise self._api_error("delete Pod", e) from e
 
     # -- status helpers -------------------------------------------------
 
-    def _pod_state(self, pod: t.Any) -> PodState:
-        metadata = _get(pod, "metadata")
-        if _get_any(metadata, "deletionTimestamp", "deletion_timestamp") is not None:
+    def _pod_state(self, pod: dict) -> PodState:
+        metadata = pod.get("metadata") or {}
+        if metadata.get("deletion_timestamp") is not None:
             return PodState.DELETING
-        status = _get(pod, "status")
-        phase = _get(status, "phase")
+        status = pod.get("status") or {}
+        phase = status.get("phase")
         if not isinstance(phase, str):
             return PodState.UNKNOWN
         try:
@@ -849,31 +755,27 @@ class KubernetesPodController:
             return PodState.UNKNOWN
 
     def _termination_details(
-        self, pod: t.Any
+        self, pod: dict
     ) -> tuple[int | None, str | None, str | None]:
-        status = _get(pod, "status")
-        statuses = _get(status, "containerStatuses")
-        if statuses is None:
-            statuses = _get_any(status, "containerStatuses", "container_statuses") or []
+        status = pod.get("status") or {}
+        statuses = status.get("container_statuses") or []
         if not statuses:
             return None, None, None
         container_status = statuses[0]
-        state = _get(container_status, "state")
-        terminated = _get(state, "terminated")
+        state = container_status.get("state") or {}
+        terminated = state.get("terminated")
         if terminated is None:
-            last_state = _get(container_status, "lastState")
-            terminated = _get(last_state, "terminated")
+            last_state = container_status.get("last_state") or {}
+            terminated = last_state.get("terminated")
         if terminated is None:
-            return None, _get(container_status, "reason"), None
-        exit_code = _get_any(terminated, "exitCode", "exit_code")
-        reason = _get_any(terminated, "reason", "reason")
-        message = _get_any(terminated, "message", "message")
+            return None, container_status.get("reason"), None
+        exit_code = terminated.get("exit_code")
         if isinstance(exit_code, bool) or not isinstance(exit_code, int):
             exit_code = None
-        return exit_code, reason, message
+        return exit_code, terminated.get("reason"), terminated.get("message")
 
     def _api_error(self, operation: str, exc: Exception) -> KubernetesAPIError:
-        status = _status_code(exc)
+        status = getattr(exc, "status", None)
         suffix = f" [HTTP {status}]" if status is not None else ""
         return KubernetesAPIError(
             f"Kubernetes {operation} failed ({type(exc).__name__}){suffix}"

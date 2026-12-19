@@ -83,7 +83,10 @@ class FakeCoreV1Api:
         value = store.get((namespace, name))
         if value is None:
             raise FakeApiException(404, "NotFound")
-        return copy.deepcopy(value)
+        if isinstance(value, (k8s_client.V1Pod, k8s_client.V1Secret)):
+            return copy.deepcopy(value)
+        model = k8s_client.V1Pod if store is self.pods else k8s_client.V1Secret
+        return model.from_dict(copy.deepcopy(value))
 
     def create_namespaced_secret(self, namespace, body):
         self.calls.append(("create_secret", namespace, copy.deepcopy(body)))
@@ -239,13 +242,29 @@ def pod_phase(
         terminated = {}
         if exit_code is not None:
             terminated["exitCode"] = exit_code
+        else:
+            # The client model requires this field; clear it below to exercise
+            # the controller's defensive handling of an incomplete status.
+            terminated["exitCode"] = 0
         if reason is not None:
             terminated["reason"] = reason
         if message is not None:
             terminated["message"] = message
         pod["status"]["containerStatuses"] = [
-            {"name": "user-endpoint", "state": {"terminated": terminated}}
+            {
+                "name": "user-endpoint",
+                "state": {"terminated": terminated},
+                "image": pod["spec"]["containers"][0]["image"],
+                "imageID": "test-image-id",
+                "ready": False,
+                "restartCount": 0,
+            }
         ]
+        if exit_code is None:
+            model = k8s_client.V1Pod.from_dict(pod)
+            terminated = model.status.container_statuses[0].state.terminated
+            terminated.__dict__["exit_code"] = None
+            fake_api.pods[(namespace, pod_name)] = model
 
 
 def decrypt_secret(secret: dict, key_name: str) -> dict:
@@ -272,7 +291,7 @@ def test_real_v1pod_is_accepted_through_lifecycle(
     fake_api.pods[(settings.namespace, pod_name)] = real_pod
 
     assert controller._pod_is_owned(
-        real_pod, key, mapped_identity.poduser.supplemental_groups
+        real_pod.to_dict(), key, mapped_identity.poduser.supplemental_groups
     )
     events = controller.poll()
     assert [event.state for event in events] == [PodState.PENDING]
@@ -303,7 +322,7 @@ def test_real_v1pod_rejects_environment_tampering(
     real_pod = k8s_client.V1Pod.from_dict(manifest)
 
     assert not controller._pod_is_owned(
-        real_pod, key, mapped_identity.poduser.supplemental_groups
+        real_pod.to_dict(), key, mapped_identity.poduser.supplemental_groups
     )
 
 
@@ -371,16 +390,9 @@ def test_start_rejects_foreign_pod_with_wrong_binding(
     key = make_key(mapped_identity)
     request = make_request(mapped_identity, key)
     pod_name = key.pod_name(settings.name_prefix)
-    fake_api.pods[(settings.namespace, pod_name)] = {
-        "apiVersion": "v1",
-        "kind": "Pod",
-        "metadata": {
-            "name": pod_name,
-            "namespace": settings.namespace,
-            "labels": {"globus-compute.io/identity": "foreign"},
-        },
-        "spec": {},
-    }
+    foreign_pod = build_pod_manifest(request, settings)
+    foreign_pod["metadata"]["labels"] = {"globus-compute.io/identity": "foreign"}
+    fake_api.pods[(settings.namespace, pod_name)] = foreign_pod
 
     with pytest.raises(KubernetesOwnershipError):
         controller.start(request)

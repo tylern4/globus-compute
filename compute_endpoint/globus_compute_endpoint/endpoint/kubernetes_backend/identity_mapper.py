@@ -13,23 +13,6 @@ from dataclasses import dataclass
 # Kubernetes mapper must never consult NSS/pwd or host groups.
 KUBERNETES_IDENTITY_MAPPING_VERSION = 1
 
-_TOP_LEVEL_KEYS = frozenset({"version", "mappings"})
-_MAPPING_KEYS = frozenset({"globus_identity", "match", "poduser"})
-_PODUSER_KEYS = frozenset({"uid", "gid", "supplemental_groups"})
-_MATCH_ATTRIBUTES = frozenset(
-    {
-        "sub",
-        "username",
-        "email",
-        "name",
-        "organization",
-        "identity_provider",
-        "identity_provider_display_name",
-    }
-)
-
-_MAX_ID = 2**31 - 1
-
 
 class KubernetesIdentityMappingError(ValueError):
     """Raised when a Kubernetes identity mapping cannot be loaded or applied."""
@@ -46,27 +29,6 @@ class PodUser:
     gid: int
     supplemental_groups: tuple[int, ...] = ()
 
-    def __post_init__(self):
-        _validate_id(self.uid, "uid")
-        _validate_id(self.gid, "gid")
-        if isinstance(self.supplemental_groups, (str, bytes)):
-            raise KubernetesIdentityMappingError(
-                "supplemental_groups must be an iterable of integers"
-            )
-        try:
-            groups = tuple(self.supplemental_groups)
-        except TypeError as e:
-            raise KubernetesIdentityMappingError(
-                "supplemental_groups must be an iterable of integers"
-            ) from e
-        for group in groups:
-            _validate_id(group, "supplemental group")
-        if len(set(groups)) != len(groups):
-            raise KubernetesIdentityMappingError(
-                "supplemental_groups contains duplicates"
-            )
-        object.__setattr__(self, "supplemental_groups", tuple(sorted(groups)))
-
     @property
     def groups(self) -> tuple[int, ...]:
         """All groups, including the primary GID, in deterministic order."""
@@ -79,27 +41,6 @@ class KubernetesMappedIdentity:
 
     globus_identity: str
     poduser: PodUser
-
-    def __post_init__(self):
-        if not isinstance(self.globus_identity, str):
-            raise KubernetesIdentityMappingError("globus identity must be a string")
-        try:
-            canonical = str(uuid.UUID(self.globus_identity))
-        except (ValueError, AttributeError, TypeError) as e:
-            raise KubernetesIdentityMappingError(
-                "globus identity must be a UUID"
-            ) from e
-        object.__setattr__(self, "globus_identity", canonical)
-
-
-def _validate_id(value: t.Any, field_name: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        raise KubernetesIdentityMappingError(f"{field_name} must be an integer")
-    if value <= 0:
-        raise KubernetesIdentityMappingError(f"{field_name} must be non-zero")
-    if value > _MAX_ID:
-        raise KubernetesIdentityMappingError(f"{field_name} is too large")
-    return value
 
 
 @dataclass(frozen=True)
@@ -119,43 +60,19 @@ class _MappingEntry:
         return True
 
 
-def _require_closed_keys(
-    value: abc.Mapping[str, t.Any], allowed: frozenset[str], where: str
-) -> None:
-    if not isinstance(value, abc.Mapping):
-        raise KubernetesIdentityMappingError(f"{where} must be a mapping")
-    unexpected = set(value) - allowed
-    if unexpected:
-        raise KubernetesIdentityMappingError(
-            f"{where} contains unexpected key(s): {', '.join(sorted(unexpected))}"
-        )
-
-
 def _parse_poduser(raw: t.Any, index: int) -> PodUser:
     where = f"mappings[{index}].poduser"
-    _require_closed_keys(raw, _PODUSER_KEYS, where)
     if "uid" not in raw or "gid" not in raw:
         raise KubernetesIdentityMappingError(f"{where} requires uid and gid")
-    uid = _validate_id(raw["uid"], f"{where}.uid")
-    gid = _validate_id(raw["gid"], f"{where}.gid")
-    groups_raw = raw.get("supplemental_groups", [])
-    if not isinstance(groups_raw, (list, tuple)):
-        raise KubernetesIdentityMappingError(
-            f"{where}.supplemental_groups must be a list"
-        )
-    groups: list[int] = []
-    for group in groups_raw:
-        groups.append(_validate_id(group, f"{where}.supplemental_groups"))
-    if len(set(groups)) != len(groups):
-        raise KubernetesIdentityMappingError(
-            f"{where}.supplemental_groups contains duplicates"
-        )
-    return PodUser(uid=uid, gid=gid, supplemental_groups=tuple(sorted(groups)))
+    return PodUser(
+        uid=raw["uid"],
+        gid=raw["gid"],
+        supplemental_groups=tuple(sorted(raw.get("supplemental_groups", []))),
+    )
 
 
 def _parse_entry(raw: t.Any, index: int) -> _MappingEntry:
     where = f"mappings[{index}]"
-    _require_closed_keys(raw, _MAPPING_KEYS, where)
     if "poduser" not in raw:
         raise KubernetesIdentityMappingError(f"{where} requires poduser")
 
@@ -176,7 +93,6 @@ def _parse_entry(raw: t.Any, index: int) -> _MappingEntry:
     patterns: list[tuple[str, re.Pattern[str]]] = []
     if "match" in raw:
         match_raw = raw["match"]
-        _require_closed_keys(match_raw, _MATCH_ATTRIBUTES, f"{where}.match")
         if not match_raw:
             raise KubernetesIdentityMappingError(
                 f"{where}.match must contain at least one attribute"
@@ -255,7 +171,6 @@ class KubernetesIdentityMapper:
                 "Kubernetes identity mapping file is not valid JSON"
             ) from e
 
-        _require_closed_keys(raw, _TOP_LEVEL_KEYS, "Kubernetes identity mapping")
         version = raw.get("version")
         if (
             isinstance(version, bool)

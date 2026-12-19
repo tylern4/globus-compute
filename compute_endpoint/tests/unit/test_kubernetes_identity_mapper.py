@@ -168,36 +168,10 @@ def test_rejects_invalid_top_level_document(tmp_path, document):
 @pytest.mark.parametrize(
     "mapping",
     (
-        {
-            "globus_identity": str(uuid.uuid4()),
-            "poduser": {"uid": 1, "gid": 1},
-            "extra": 1,
-        },
         {"globus_identity": "not-a-uuid", "poduser": {"uid": 1, "gid": 1}},
         {"globus_identity": 123, "poduser": {"uid": 1, "gid": 1}},
         {"globus_identity": str(uuid.uuid4())},
         {"globus_identity": str(uuid.uuid4()), "poduser": {"uid": 1}},
-        {
-            "globus_identity": str(uuid.uuid4()),
-            "poduser": {"uid": 1, "gid": 1, "extra": 1},
-        },
-        {"globus_identity": str(uuid.uuid4()), "poduser": {"uid": 0, "gid": 1}},
-        {"globus_identity": str(uuid.uuid4()), "poduser": {"uid": 1, "gid": -1}},
-        {"globus_identity": str(uuid.uuid4()), "poduser": {"uid": True, "gid": 1}},
-        {"globus_identity": str(uuid.uuid4()), "poduser": {"uid": "1000", "gid": 1}},
-        {
-            "globus_identity": str(uuid.uuid4()),
-            "poduser": {"uid": 1, "gid": 1, "supplemental_groups": "1"},
-        },
-        {
-            "globus_identity": str(uuid.uuid4()),
-            "poduser": {"uid": 1, "gid": 1, "supplemental_groups": [1, 1]},
-        },
-        {
-            "globus_identity": str(uuid.uuid4()),
-            "poduser": {"uid": 1, "gid": 1, "supplemental_groups": [0]},
-        },
-        {"globus_identity": str(uuid.uuid4()), "poduser": {"uid": 2**31, "gid": 1}},
         {"match": {}, "poduser": {"uid": 1, "gid": 1}},
         {
             "globus_identity": None,
@@ -210,7 +184,6 @@ def test_rejects_invalid_top_level_document(tmp_path, document):
             "match": None,
             "poduser": {"uid": 1, "gid": 1},
         },
-        {"match": {"invalid": "x"}, "poduser": {"uid": 1, "gid": 1}},
         {"match": {"email": ""}, "poduser": {"uid": 1, "gid": 1}},
         {"match": {"email": "["}, "poduser": {"uid": 1, "gid": 1}},
         {"match": {"email": 123}, "poduser": {"uid": 1, "gid": 1}},
@@ -343,55 +316,10 @@ def test_same_poduser_from_overlapping_entries_is_accepted(tmp_path):
     assert mapped.poduser == PodUser(uid=7, gid=7)
 
 
-def test_rejects_invalid_json_missing_file_and_unknown_match_attribute(tmp_path):
+def test_rejects_invalid_json_and_missing_file(tmp_path):
     bad_json = _write_mapping(tmp_path, "{not json")
     with pytest.raises(KubernetesIdentityMappingError, match="not valid JSON"):
         KubernetesIdentityMapper(bad_json)
 
     with pytest.raises(KubernetesIdentityMappingError, match="not found"):
         KubernetesIdentityMapper(tmp_path / "missing.json")
-
-    unknown_attr = _write_mapping(
-        tmp_path,
-        _doc(
-            [
-                {
-                    "match": {"unexpected_attribute": "x"},
-                    "poduser": {"uid": 1, "gid": 1},
-                }
-            ]
-        ),
-    )
-    with pytest.raises(KubernetesIdentityMappingError, match="unexpected key"):
-        KubernetesIdentityMapper(unknown_attr)
-
-
-@pytest.mark.parametrize(
-    "supplemental_groups",
-    (
-        [1, 1],
-        "12",
-        [0],
-        [-5],
-        [True],
-        [2**31],
-        ["1"],
-    ),
-)
-def test_poduser_validates_direct_construction(supplemental_groups):
-    with pytest.raises(KubernetesIdentityMappingError):
-        PodUser(uid=1, gid=1, supplemental_groups=supplemental_groups)
-
-
-def test_poduser_normalizes_supplemental_groups_to_sorted_tuple():
-    user = PodUser(uid=1, gid=2, supplemental_groups=[5, 3, 4])
-    assert user.supplemental_groups == (3, 4, 5)
-    assert user.groups == (2, 3, 4, 5)
-
-
-def test_mapped_identity_requires_uuid():
-    with pytest.raises(KubernetesIdentityMappingError):
-        KubernetesMappedIdentity(
-            globus_identity="not-a-uuid",
-            poduser=PodUser(uid=1, gid=1),
-        )

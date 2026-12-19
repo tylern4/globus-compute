@@ -21,10 +21,6 @@ class PodUser:
     gid: int
     supplemental_groups: tuple[int, ...] = ()
 
-    @property
-    def groups(self) -> tuple[int, ...]:
-        return tuple(sorted({self.gid, *self.supplemental_groups}))
-
 
 @dataclass(frozen=True)
 class KubernetesMappedIdentity:

@@ -4,52 +4,7 @@ import typing as t
 
 from .bootstrap import SECRET_MOUNT_PATH, build_secret_string_data
 from .config import KubernetesSettings
-from .records import (
-    KubernetesStartRequest,
-    ResourceKey,
-)
-
-POD_BOOTSTRAP_MODULE = (
-    "globus_compute_endpoint.endpoint.kubernetes_backend.pod_bootstrap"
-)
-CONTAINER_NAME = "user-endpoint"
-BOOTSTRAP_VOLUME_NAME = "bootstrap"
-HOME_VOLUME_NAME = "home"
-WORK_VOLUME_NAME = "work"
-TMP_VOLUME_NAME = "tmp"
-BOOTSTRAP_SECRET_MODE = 0o440
-
-
-def pod_command(ep_name: str) -> list[str]:
-    """Return the exact fixed container command for a user endpoint Pod."""
-    return [
-        "python",
-        "-m",
-        POD_BOOTSTRAP_MODULE,
-        "--endpoint-name",
-        ep_name,
-    ]
-
-
-def _resource_requirements(settings: KubernetesSettings) -> dict:
-    requests: dict[str, str] = {}
-    limits: dict[str, str] = {}
-    resources = settings.resources
-    if resources.cpu_request is not None:
-        requests["cpu"] = resources.cpu_request
-    if resources.memory_request is not None:
-        requests["memory"] = resources.memory_request
-    if resources.cpu_limit is not None:
-        limits["cpu"] = resources.cpu_limit
-    if resources.memory_limit is not None:
-        limits["memory"] = resources.memory_limit
-
-    result: dict[str, t.Any] = {}
-    if requests:
-        result["requests"] = requests
-    if limits:
-        result["limits"] = limits
-    return result
+from .records import KubernetesStartRequest
 
 
 def build_secret_manifest(
@@ -74,17 +29,6 @@ def build_secret_manifest(
     }
 
 
-def pod_environment(key: ResourceKey, settings: KubernetesSettings) -> list[dict]:
-    """Return the exact, credential-free container environment."""
-    return [
-        {"name": "HOME", "value": settings.home_path},
-        {"name": "USER", "value": f"poduser-{key.uid}"},
-        {"name": "TMPDIR", "value": settings.tmp_path},
-        {"name": "PATH", "value": "/usr/local/bin:/usr/bin:/bin"},
-        {"name": "PYTHONUNBUFFERED", "value": "1"},
-    ]
-
-
 def build_pod_manifest(
     request: KubernetesStartRequest,
     settings: KubernetesSettings,
@@ -101,7 +45,13 @@ def build_pod_manifest(
     labels = key.labels()
     annotations = key.annotations()
 
-    env = pod_environment(key, settings)
+    env = [
+        {"name": "HOME", "value": settings.home_path},
+        {"name": "USER", "value": f"poduser-{key.uid}"},
+        {"name": "TMPDIR", "value": settings.tmp_path},
+        {"name": "PATH", "value": "/usr/local/bin:/usr/bin:/bin"},
+        {"name": "PYTHONUNBUFFERED", "value": "1"},
+    ]
 
     container_security_context = {
         "allowPrivilegeEscalation": False,
@@ -120,25 +70,46 @@ def build_pod_manifest(
     }
 
     container: dict[str, t.Any] = {
-        "name": CONTAINER_NAME,
+        "name": "user-endpoint",
         "image": settings.image,
         "imagePullPolicy": settings.image_pull_policy,
-        "command": pod_command(key.ep_name),
+        "command": [
+            "python",
+            "-m",
+            "globus_compute_endpoint.endpoint.kubernetes_backend.pod_bootstrap",
+            "--endpoint-name",
+            key.ep_name,
+        ],
         "workingDir": settings.work_path,
         "env": env,
         "securityContext": container_security_context,
         "volumeMounts": [
             {
-                "name": BOOTSTRAP_VOLUME_NAME,
+                "name": "bootstrap",
                 "mountPath": SECRET_MOUNT_PATH,
                 "readOnly": True,
             },
-            {"name": HOME_VOLUME_NAME, "mountPath": settings.home_path},
-            {"name": WORK_VOLUME_NAME, "mountPath": settings.work_path},
-            {"name": TMP_VOLUME_NAME, "mountPath": settings.tmp_path},
+            {"name": "home", "mountPath": settings.home_path},
+            {"name": "work", "mountPath": settings.work_path},
+            {"name": "tmp", "mountPath": settings.tmp_path},
         ],
     }
-    resources = _resource_requirements(settings)
+    requests: dict[str, str] = {}
+    limits: dict[str, str] = {}
+    if settings.resources.cpu_request is not None:
+        requests["cpu"] = settings.resources.cpu_request
+    if settings.resources.memory_request is not None:
+        requests["memory"] = settings.resources.memory_request
+    if settings.resources.cpu_limit is not None:
+        limits["cpu"] = settings.resources.cpu_limit
+    if settings.resources.memory_limit is not None:
+        limits["memory"] = settings.resources.memory_limit
+
+    resources: dict[str, t.Any] = {}
+    if requests:
+        resources["requests"] = requests
+    if limits:
+        resources["limits"] = limits
     if resources:
         container["resources"] = resources
 
@@ -160,16 +131,16 @@ def build_pod_manifest(
             "containers": [container],
             "volumes": [
                 {
-                    "name": BOOTSTRAP_VOLUME_NAME,
+                    "name": "bootstrap",
                     "secret": {
                         "secretName": key.secret_name(settings.name_prefix),
-                        "defaultMode": BOOTSTRAP_SECRET_MODE,
+                        "defaultMode": 0o440,
                         "optional": False,
                     },
                 },
-                {"name": HOME_VOLUME_NAME, "emptyDir": {}},
-                {"name": WORK_VOLUME_NAME, "emptyDir": {}},
-                {"name": TMP_VOLUME_NAME, "emptyDir": {}},
+                {"name": "home", "emptyDir": {}},
+                {"name": "work", "emptyDir": {}},
+                {"name": "tmp", "emptyDir": {}},
             ],
             **(
                 {

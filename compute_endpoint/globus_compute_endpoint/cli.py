@@ -806,7 +806,6 @@ def _do_register_endpoint(
     ep_dir: pathlib.Path,
     ep_config: CoreEndpointConfig,
     ep_uuid: str | None,
-    endpoint_class=CoreEndpoint,
     multi_user: bool | None = None,
 ) -> dict:
     if multi_user is None:
@@ -821,7 +820,7 @@ def _do_register_endpoint(
         reg_info = gcc.register_endpoint(
             name=ep_dir.name,
             endpoint_id=ep_uuid or Endpoint.get_endpoint_id(ep_dir),
-            metadata=endpoint_class.get_metadata(ep_dir, ep_config),
+            metadata=CoreEndpoint.get_metadata(ep_dir, ep_config),
             public=ep_config.public,
             multi_user=multi_user,
             display_name=ep_config.display_name,
@@ -946,7 +945,7 @@ def _start_core_endpoint(
             )
 
         reg_info = _do_register_endpoint(
-            ep_dir, ep_config, endpoint_uuid, endpoint_class, multi_user
+            ep_dir, ep_config, endpoint_uuid, multi_user=multi_user
         )
         error_exit_ctx.reg_info = reg_info
 

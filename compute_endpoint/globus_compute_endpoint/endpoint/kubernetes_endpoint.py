@@ -22,7 +22,6 @@ from cryptography.fernet import Fernet
 from globus_compute_common.messagepack import pack
 from globus_compute_common.messagepack.message_types import EPStatusReport
 from globus_compute_endpoint.endpoint.config.config import MINIMUM_HEARTBEAT
-from globus_compute_endpoint.endpoint.core_endpoint import CoreEndpoint
 from globus_compute_endpoint.endpoint.config.utils import (
     load_user_config_schema,
     load_user_config_template,
@@ -267,10 +266,6 @@ class KubernetesEndpoint:
 
         self._valid_method_name_re = re.compile(r"^cmd_[A-Za-z][0-9A-Za-z_]{0,99}$")
         self._max_command_skew_s = 180
-
-    @staticmethod
-    def get_metadata(ep_dir: pathlib.Path, config: KubernetesEndpointConfig) -> dict:
-        return CoreEndpoint.get_metadata(ep_dir, config)
 
     def request_shutdown(self, sig_num=None, curr_stack_frame=None):
         self._time_to_stop = True

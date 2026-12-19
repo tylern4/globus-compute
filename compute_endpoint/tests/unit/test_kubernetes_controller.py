@@ -8,10 +8,6 @@ from unittest import mock
 
 import pytest
 from cryptography.fernet import Fernet
-from globus_compute_endpoint.endpoint.kubernetes_backend.bootstrap import (
-    BOOTSTRAP_FILE,
-    CREDENTIALS_FILE,
-)
 from globus_compute_endpoint.endpoint.kubernetes_backend.config import (
     KubernetesSettings,
 )
@@ -241,8 +237,8 @@ def pod_phase(fake_api, namespace, pod_name, phase, *, exit_code=None):
 
 
 def decrypt_secret(secret: dict) -> dict:
-    bootstrap = json.loads(secret["stringData"][BOOTSTRAP_FILE])
-    token = secret["stringData"][CREDENTIALS_FILE]
+    bootstrap = json.loads(secret["stringData"]["bootstrap.json"])
+    token = secret["stringData"]["credentials.enc"]
     return json.loads(Fernet(bootstrap["enckey"]).decrypt(token.encode()))
 
 
@@ -273,7 +269,7 @@ def test_start_creates_secret_then_pod(controller, fake_api, settings, mapped_id
         "create_secret",
     ]
     secret = fake_api.secrets[(settings.namespace, secret_name)]
-    assert json.loads(secret["stringData"][BOOTSTRAP_FILE])["ep_info"] == {
+    assert json.loads(secret["stringData"]["bootstrap.json"])["ep_info"] == {
         "tag": "first"
     }
     assert decrypt_secret(secret) == {"amqp_creds": request.amqp_creds}

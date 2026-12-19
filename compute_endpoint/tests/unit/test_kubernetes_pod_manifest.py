@@ -8,10 +8,7 @@ from dataclasses import replace
 import pytest
 from cryptography.fernet import Fernet
 from globus_compute_endpoint.endpoint.kubernetes_backend.bootstrap import (
-    BOOTSTRAP_FILE,
-    CREDENTIALS_FILE,
     CREDENTIALS_PATH,
-    build_bootstrap_payload,
     build_secret_string_data,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.config import (
@@ -23,13 +20,10 @@ from globus_compute_endpoint.endpoint.kubernetes_backend.identity_mapper import 
     PodUser,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.pod import (
-    BOOTSTRAP_SECRET_MODE,
     build_pod_manifest,
     build_secret_manifest,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.records import (
-    APP_NAME_LABEL,
-    APP_NAME_VALUE,
     KubernetesStartRequest,
     ResourceKey,
 )
@@ -101,7 +95,8 @@ def settings():
 
 
 def test_bootstrap_payload_is_closed_and_excludes_credentials(start_request):
-    payload = json.loads(build_bootstrap_payload(start_request))
+    data = build_secret_string_data(start_request)
+    payload = json.loads(data["bootstrap.json"])
 
     assert set(payload) == {
         "config",
@@ -123,20 +118,18 @@ def test_bootstrap_payload_is_closed_and_excludes_credentials(start_request):
 def test_bootstrap_omits_allowed_functions_when_unset(start_request):
     request = copy.copy(start_request)
     object.__setattr__(request, "allowed_functions", None)
-    payload = json.loads(build_bootstrap_payload(request))
+    data = build_secret_string_data(request)
+    payload = json.loads(data["bootstrap.json"])
     assert "allowed_functions" not in payload
     assert set(payload) == {"config", "ep_info", "cred_path", "enckey"}
 
 
 def test_secret_string_data_contains_exact_keys(start_request):
     data = build_secret_string_data(start_request)
-    assert set(data) == {BOOTSTRAP_FILE, CREDENTIALS_FILE}
-    assert BOOTSTRAP_FILE == "bootstrap.json"
-    assert CREDENTIALS_FILE == "credentials.enc"
-    assert data[BOOTSTRAP_FILE] == build_bootstrap_payload(start_request)
-    token = data[CREDENTIALS_FILE]
+    assert set(data) == {"bootstrap.json", "credentials.enc"}
+    token = data["credentials.enc"]
     assert "secret" not in token and "heartbeat" not in token
-    decrypted = Fernet(start_request.enckey).decrypt(data[CREDENTIALS_FILE].encode())
+    decrypted = Fernet(start_request.enckey).decrypt(token.encode())
     assert json.loads(decrypted) == {"amqp_creds": start_request.amqp_creds}
 
 
@@ -198,7 +191,7 @@ def test_pod_manifest_hardening(start_request, settings):
     assert set(volumes) == {"bootstrap", "home", "work", "tmp"}
     assert volumes["bootstrap"]["secret"] == {
         "secretName": start_request.key.secret_name(settings.name_prefix),
-        "defaultMode": BOOTSTRAP_SECRET_MODE,
+        "defaultMode": 0o440,
         "optional": False,
     }
     assert volumes["home"]["emptyDir"] == {}
@@ -240,7 +233,7 @@ def test_pod_manifest_resources_and_labels(start_request, settings):
     assert container["workingDir"] == settings.work_path
     assert metadata["name"] == start_request.key.pod_name(settings.name_prefix)
     assert metadata["namespace"] == settings.namespace
-    assert metadata["labels"][APP_NAME_LABEL] == APP_NAME_VALUE
+    assert metadata["labels"]["app.kubernetes.io/name"] == "globus-compute-endpoint"
     assert metadata["annotations"]["globus-compute.io/endpoint-name"] == "alice-ep"
 
 

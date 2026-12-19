@@ -7,13 +7,6 @@ from enum import Enum
 
 from .identity_mapper import KubernetesMappedIdentity
 
-APP_NAME_LABEL = "app.kubernetes.io/name"
-APP_NAME_VALUE = "globus-compute-endpoint"
-MANAGED_BY_LABEL = "app.kubernetes.io/managed-by"
-MANAGED_BY_VALUE = "globus-compute"
-COMPONENT_LABEL = "app.kubernetes.io/component"
-COMPONENT_VALUE = "user-endpoint"
-
 
 class KubernetesBackendError(RuntimeError):
     """A user endpoint lifecycle operation failed."""
@@ -57,16 +50,13 @@ class ResourceKey:
 
     def labels(self) -> dict[str, str]:
         return {
-            APP_NAME_LABEL: APP_NAME_VALUE,
-            MANAGED_BY_LABEL: MANAGED_BY_VALUE,
-            COMPONENT_LABEL: COMPONENT_VALUE,
+            "app.kubernetes.io/name": "globus-compute-endpoint",
+            "app.kubernetes.io/managed-by": "globus-compute",
+            "app.kubernetes.io/component": "user-endpoint",
         }
 
     def annotations(self) -> dict[str, str]:
         return {"globus-compute.io/endpoint-name": self.ep_name}
-
-    def __str__(self) -> str:
-        return f"{self.ep_name} (uep={self.endpoint_uuid})"
 
 
 class PodState(str, Enum):

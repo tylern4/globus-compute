@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 import pathlib
-import pwd
 import uuid
 from concurrent.futures import Future
 from types import SimpleNamespace
@@ -411,25 +410,6 @@ def test_constructor_fails_when_template_cannot_be_loaded(endpoint_factory, tmp_
             },
         )
     assert exc_info.value.code == os.EX_CONFIG
-
-
-def test_get_metadata(endpoint_factory, monkeypatch):
-    ep = endpoint_factory()
-    monkeypatch.setattr(
-        "pwd.getpwuid",
-        lambda uid: pwd.struct_passwd(("meta-user", "", 1, 1, "", "/", "/bin/sh")),
-    )
-    metadata = KubernetesEndpoint.get_metadata(ep.conf_dir, ep._config)
-    assert (
-        metadata["endpoint_version"]
-        == __import__("globus_compute_endpoint").__version__
-    )
-    assert metadata["local_user"] == "meta-user"
-    assert metadata["endpoint_config"] == ep._config.source_content
-    assert metadata["user_config_template"] == DEFAULT_TEMPLATE
-    assert metadata["user_config_schema"] is None
-    assert metadata["hostname"]
-    assert metadata["python_version"]
 
 
 # -- command protocol validation and authentication --------------------

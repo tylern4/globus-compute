@@ -35,7 +35,6 @@ def test_explicit_mapping_uses_typed_numeric_poduser(tmp_path):
     mapped = mapper.map_identities([{"sub": IDENTITY.upper()}])
     assert mapped.globus_identity == IDENTITY
     assert mapped.poduser == PodUser(1000, 2000, (3000, 4000))
-    assert mapped.poduser.groups == (2000, 3000, 4000)
 
 
 def test_explicit_mapping_canonicalizes_configured_uuid(tmp_path):

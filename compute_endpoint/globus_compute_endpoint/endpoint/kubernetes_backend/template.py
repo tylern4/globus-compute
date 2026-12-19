@@ -15,24 +15,6 @@ from jinja2.sandbox import SandboxedEnvironment
 from .identity_mapper import KubernetesMappedIdentity
 
 
-def _mapped_identity_payload(
-    identity: KubernetesMappedIdentity, *, home_path: str
-) -> dict:
-    user = identity.poduser
-    return {
-        "local": {
-            "uname": f"poduser-{user.uid}",
-            "uid": user.uid,
-            "gid": user.gid,
-            "groups": list(user.groups),
-            "gecos": "",
-            "dir": home_path,
-            "shell": "/bin/sh",
-        },
-        "globus": {"id": identity.globus_identity},
-    }
-
-
 def render_kubernetes_user_config(
     parent_config: CoreEndpointConfig,
     user_config_template: str,
@@ -50,7 +32,19 @@ def render_kubernetes_user_config(
     _user_opts = user_opts or {}
     _validate_user_opts(_user_opts, user_config_schema)
     _user_opts = _sanitize_user_json(_user_opts)
-    mapped = _mapped_identity_payload(mapped_identity, home_path=home_path)
+    user = mapped_identity.poduser
+    mapped = {
+        "local": {
+            "uname": f"poduser-{user.uid}",
+            "uid": user.uid,
+            "gid": user.gid,
+            "groups": sorted({user.gid, *user.supplemental_groups}),
+            "gecos": "",
+            "dir": home_path,
+            "shell": "/bin/sh",
+        },
+        "globus": {"id": mapped_identity.globus_identity},
+    }
     env = {
         "GLOBUS_COMPUTE_ENDPOINT_NAME": ep_name,
         "HOME": home_path,

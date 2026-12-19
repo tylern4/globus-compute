@@ -314,17 +314,6 @@ class KubernetesEndpoint:
             "\n\n========== Kubernetes Endpoint begins: %s", self._endpoint_uuid_str
         )
 
-        msg_out = None
-        if sys.stdout.isatty():
-            msg_out = sys.stdout
-        elif sys.stderr.isatty():
-            msg_out = sys.stderr
-
-        if msg_out:
-            hc, hl, r = "\033[?25l", "\033[104m", "\033[m"
-            pld = f"{hl}{self._endpoint_uuid_str}{r}"
-            print(f"{hc}        >>> Endpoint ID: {pld} <<<", file=msg_out)
-
         self._install_signal_handlers()
         self._command.start()
         self._heartbeat_publisher.start()
@@ -362,8 +351,6 @@ class KubernetesEndpoint:
             "Shutdown complete.\n---------- Kubernetes Endpoint ends: %s\n\n",
             self._endpoint_uuid_str,
         )
-        if msg_out:
-            print("\033[?25h", end="", file=msg_out)
 
     def _event_loop(self):
         last_heartbeat = 0.0
@@ -457,9 +444,7 @@ class KubernetesEndpoint:
                 f"  ({type(e).__name__}) {e}{identity_for_log}"
             )
             log.error(msg)
-            self._send_failure_notice(
-                command_kwargs, msg=msg, user_ident=identity_for_log
-            )
+            self._send_failure_notice(command_kwargs, msg=msg)
             return
         except Exception as e:
             msg = "Unhandled error attempting to map to a Kubernetes pod user."
@@ -468,7 +453,6 @@ class KubernetesEndpoint:
             self._send_failure_notice(
                 command_kwargs,
                 msg=f"{msg}{identity_for_log}",
-                user_ident=identity_for_log,
             )
             return
 
@@ -496,20 +480,13 @@ class KubernetesEndpoint:
                 " to recreate this error message at will, consider reaching out to the"
                 " endpoint administrator or the Globus Compute team."
             )
-            self._send_failure_notice(
-                command_kwargs, msg=msg, user_ident=identity_for_log
-            )
+            self._send_failure_notice(command_kwargs, msg=msg)
         except Exception:
             # Do not log kwargs: they contain AMQP credentials.
             log.exception("Unable to execute command: %s%s", command, identity_for_log)
-            self._send_failure_notice(command_kwargs, user_ident=identity_for_log)
+            self._send_failure_notice(command_kwargs)
 
-    def _send_failure_notice(
-        self,
-        kwargs: dict,
-        msg: str | None = None,
-        user_ident: str = "",
-    ) -> None:
+    def _send_failure_notice(self, kwargs: dict, msg: str | None = None) -> None:
         """Publish a startup failure in-process; never fork or exit."""
         amqp_creds = kwargs.get("amqp_creds") if isinstance(kwargs, dict) else None
         if not isinstance(amqp_creds, dict):
@@ -545,8 +522,6 @@ class KubernetesEndpoint:
                 type(e).__name__,
                 _redact_url_creds(str(e)),
             )
-        if user_ident:
-            log.debug("Failure notice context:%s", user_ident)
 
     def cmd_start_endpoint(
         self,
@@ -606,7 +581,6 @@ class KubernetesEndpoint:
 
         intent = KubernetesStartIntent(
             key=key,
-            ep_name=ep_name,
             identity=identity,
             user_opts=dict(user_opts),
             user_runtime=dict(user_runtime),
@@ -639,7 +613,7 @@ class KubernetesEndpoint:
                 self._user_config_template,
                 self.user_config_template_path,
                 intent.identity,
-                ep_name=intent.ep_name,
+                ep_name=intent.key.ep_name,
                 home_path=self._config.kubernetes.home_path,
                 tmp_path=self._config.kubernetes.tmp_path,
                 user_config_schema=self._user_config_schema,
@@ -648,7 +622,9 @@ class KubernetesEndpoint:
             )
         except Exception as e:
             log.debug(
-                "Unable to render user configuration for %s", intent.ep_name, exc_info=e
+                "Unable to render user configuration for %s",
+                intent.key.ep_name,
+                exc_info=e,
             )
             raise InvalidUserError(
                 "Unable to render the user endpoint configuration; contact the"
@@ -663,7 +639,6 @@ class KubernetesEndpoint:
         }
         return KubernetesStartRequest(
             key=intent.key,
-            ep_name=intent.ep_name,
             identity=intent.identity,
             config_yaml=config_yaml,
             amqp_creds=intent.amqp_creds,

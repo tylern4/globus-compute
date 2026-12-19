@@ -315,7 +315,6 @@ def make_credential_provider(
         from cryptography.fernet import Fernet
 
         _cred_path = _os.fspath(cred_path)
-        del cred_fd, cred_path, reg_info
 
         def _credential_provider() -> dict:
             with open(_cred_path, "rb") as cred_f:

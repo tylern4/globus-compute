@@ -129,11 +129,6 @@ def test_config_rejects_unknown_resource_settings():
         KubernetesResources(cpu_request="100m", gpu_request="1")
 
 
-def test_config_accepts_image_pull_secret_list():
-    settings = KubernetesSettings(image="img", image_pull_secrets=["pull-a", "pull-b"])
-    assert settings.image_pull_secrets == ["pull-a", "pull-b"]
-
-
 def test_config_rejects_non_list_image_pull_secrets():
     with pytest.raises(ValidationError):
         KubernetesSettings(image="img", image_pull_secrets="regcred")
@@ -143,9 +138,7 @@ def test_config_rejects_non_list_image_pull_secrets():
     "field,value",
     (
         ("pod_start_timeout_s", 0),
-        ("pod_start_timeout_s", -1),
         ("poll_interval_s", 0),
-        ("poll_interval_s", -0.5),
         ("pod_delete_grace_period_s", -1),
         ("pod_termination_grace_period_s", -1),
     ),

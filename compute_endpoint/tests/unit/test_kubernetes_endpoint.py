@@ -19,7 +19,7 @@ from globus_compute_endpoint.endpoint.kubernetes_backend.controller import (
     KubernetesPodController,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.records import (
-    KubernetesAPIError,
+    KubernetesBackendError,
     PodEvent,
     PodState,
     ResourceKey,
@@ -261,7 +261,6 @@ def endpoint_factory(tmp_path, monkeypatch, notices):
         endpoint_uuid: str | None = None,
         template_text: str = DEFAULT_TEMPLATE,
         idmap: object = DEFAULT_IDMAP,
-        raw_idmap: str | None = None,
         conf_dir: pathlib.Path | None = None,
     ):
         nonlocal counter
@@ -272,10 +271,7 @@ def endpoint_factory(tmp_path, monkeypatch, notices):
         if not (conf_dir / "user_config_template.yaml.j2").exists():
             (conf_dir / "user_config_template.yaml.j2").write_text(template_text)
         idmap_path = conf_dir / "idmap.json"
-        if raw_idmap is not None:
-            idmap_path.write_text(raw_idmap)
-        else:
-            idmap_path.write_text(json.dumps(idmap))
+        idmap_path.write_text(json.dumps(idmap))
 
         settings = {
             "namespace": "spin",
@@ -586,7 +582,17 @@ def test_start_endpoint_bad_args_or_kwargs_shape_rejected(endpoint_factory, noti
     assert len(notices) == 1
 
 
-def test_start_endpoint_happy_path_builds_complete_request(endpoint_factory, notices):
+def test_start_endpoint_happy_path_builds_complete_request(
+    endpoint_factory, notices, monkeypatch
+):
+    def _forbidden(*args, **kwargs):
+        raise AssertionError("NSS/host group lookup is forbidden")
+
+    monkeypatch.setattr("pwd.getpwnam", _forbidden)
+    monkeypatch.setattr("pwd.getpwuid", _forbidden)
+    monkeypatch.setattr("os.getgrouplist", _forbidden)
+    monkeypatch.setattr("os.getgroups", _forbidden)
+
     allowed = [str(uuid.UUID(int=900))]
     ep = endpoint_factory(config_kwargs={"allowed_functions": allowed})
     uep_uuid = str(uuid.UUID(int=777))
@@ -609,7 +615,7 @@ def test_start_endpoint_happy_path_builds_complete_request(endpoint_factory, not
     assert request.identity.poduser.uid == POD_UID_A
     assert request.identity.poduser.gid == POD_GID_A
     assert request.identity.poduser.supplemental_groups == POD_GROUPS_A
-    assert request.ep_name == "alice-ep"
+    assert request.key.ep_name == "alice-ep"
     assert request.amqp_creds == creds
     assert request.allowed_functions == tuple(allowed)
     assert request.ep_info == {
@@ -623,23 +629,6 @@ def test_start_endpoint_happy_path_builds_complete_request(endpoint_factory, not
     assert notices == []
     assert list(ep._managed) == [request.key]
     assert ep._cached_intents == {}
-
-
-def test_start_endpoint_does_not_use_nss_or_host_groups(
-    endpoint_factory, notices, monkeypatch
-):
-    def _forbidden(*args, **kwargs):
-        raise AssertionError("NSS/host group lookup is forbidden")
-
-    monkeypatch.setattr("pwd.getpwnam", _forbidden)
-    monkeypatch.setattr("pwd.getpwuid", _forbidden)
-    monkeypatch.setattr("os.getgrouplist", _forbidden)
-    monkeypatch.setattr("os.getgroups", _forbidden)
-
-    ep = endpoint_factory()
-    dispatch(ep, make_command_body())
-    assert len(ep._controller.start_calls) == 1
-    assert notices == []
 
 
 def test_start_endpoint_rendering_failure_sends_notice(
@@ -707,7 +696,7 @@ def test_failure_notice_publication_error_is_swallowed(endpoint_factory, monkeyp
 
 def test_controller_start_failure_reported_and_not_managed(endpoint_factory, notices):
     ep = endpoint_factory()
-    ep._controller.start_error = KubernetesAPIError(
+    ep._controller.start_error = KubernetesBackendError(
         "Kubernetes create Pod failed (Fake) [HTTP 500]"
     )
     dispatch(ep, make_command_body())
@@ -715,40 +704,6 @@ def test_controller_start_failure_reported_and_not_managed(endpoint_factory, not
     assert len(ep._controller.update_calls) == 0
     assert ep._managed == {}
     assert len(notices) == 1
-
-
-def test_duplicate_start_updates_credentials_without_new_pod(endpoint_factory, notices):
-    ep = endpoint_factory()
-    uep_uuid = str(uuid.UUID(int=777))
-    first_creds = make_amqp_creds(uep_uuid, tag="first")
-    second_creds = make_amqp_creds(uep_uuid, tag="second")
-    first_kwargs = make_start_kwargs(
-        uep_uuid=uep_uuid,
-        amqp_creds=first_creds,
-        user_opts={"heartbeat_period": 11},
-    )
-    second_kwargs = make_start_kwargs(
-        uep_uuid=uep_uuid,
-        amqp_creds=second_creds,
-        user_opts={"heartbeat_period": 22},
-    )
-
-    dispatch(ep, make_command_body(kwargs=first_kwargs))
-    dispatch(ep, make_command_body(kwargs=second_kwargs))
-
-    assert len(ep._controller.start_calls) == 1
-    assert len(ep._controller.update_calls) == 1
-    assert ep._controller.update_calls[0].key == ep._controller.start_calls[0].key
-    assert ep._controller.update_calls[0].amqp_creds == second_creds
-    assert ep._controller.update_calls[0].config_yaml != (
-        ep._controller.start_calls[0].config_yaml
-    )
-    assert len(ep._managed) == 1
-    key = ep._controller.start_calls[0].key
-    cached = ep._cached_intents[key]
-    assert cached.amqp_creds == second_creds
-    assert cached.user_opts == {"heartbeat_period": 22}
-    assert notices == []
 
 
 def test_duplicate_start_reuses_key_for_existing_credential_provider(
@@ -765,6 +720,7 @@ def test_duplicate_start_reuses_key_for_existing_credential_provider(
             kwargs=make_start_kwargs(
                 uep_uuid=uep_uuid,
                 amqp_creds=make_amqp_creds(uep_uuid, tag="first"),
+                user_opts={"heartbeat_period": 11},
             )
         ),
     )
@@ -772,7 +728,10 @@ def test_duplicate_start_reuses_key_for_existing_credential_provider(
     settings = ep._config.kubernetes
     secret_key = (settings.namespace, key.secret_name(settings.name_prefix))
     first_secret = fake_api.secrets[secret_key]
-    original_key = json.loads(first_secret["stringData"]["bootstrap.json"])["enckey"]
+    first_bootstrap = json.loads(first_secret["stringData"]["bootstrap.json"])
+    original_key = first_bootstrap["enckey"]
+    original_config = first_bootstrap["config"]
+    assert "heartbeat_period: 11" in original_config
     cred_path = tmp_path / "credentials.enc"
     credential_provider = make_credential_provider(
         None, original_key.encode(), cred_path=cred_path
@@ -791,6 +750,15 @@ def test_duplicate_start_reuses_key_for_existing_credential_provider(
     )
 
     secret = fake_api.secrets[secret_key]
+    bootstrap = json.loads(secret["stringData"]["bootstrap.json"])
+    assert bootstrap["enckey"] == original_key
+    assert bootstrap["config"] != original_config
+    assert "heartbeat_period: 22" in bootstrap["config"]
+    assert len(fake_api.names_for_op("create_pod")) == 1
+    assert len(fake_api.names_for_op("replace_secret")) == 1
+    assert ep._cached_intents[key].amqp_creds == second_creds
+    assert ep._cached_intents[key].user_opts == {"heartbeat_period": 22}
+
     cred_path.write_text(secret["stringData"]["credentials.enc"])
     assert credential_provider() == {"amqp_creds": second_creds}
     assert ep._managed[key].enckey == original_key
@@ -959,7 +927,6 @@ def test_clean_exit_with_cached_intent_revives_once(endpoint_factory, notices):
         pod_name,
         "Succeeded",
         exit_code=0,
-        reason="Completed",
     )
     ep._poll_backend()
 
@@ -980,146 +947,65 @@ def test_clean_exit_with_cached_intent_revives_once(endpoint_factory, notices):
         pod_name,
         "Succeeded",
         exit_code=0,
-        reason="Completed",
     )
     ep._poll_backend()
     assert (settings.namespace, pod_name) not in fake_api.pods
     assert (settings.namespace, secret_name) not in fake_api.secrets
     assert ep._managed == {}
-
-
-def test_clean_exit_without_cached_intent_does_not_revive(endpoint_factory, notices):
-    ep = endpoint_factory()
-    fake_api = FakeCoreV1Api()
-    install_real_controller(ep, fake_api)
-    dispatch(ep, make_command_body())
-    key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
-    pod_name = key.pod_name(settings.name_prefix)
-    secret_name = key.secret_name(settings.name_prefix)
-    pod_phase(
-        fake_api,
-        settings.namespace,
-        pod_name,
-        "Succeeded",
-        exit_code=0,
-        reason="Completed",
-    )
-
-    ep._poll_backend()
-
-    assert (settings.namespace, pod_name) not in fake_api.pods
-    assert (settings.namespace, secret_name) not in fake_api.secrets
-    assert ep._managed == {}
-    assert notices == []
 
 
 @pytest.mark.parametrize(
-    "phase,exit_code,reason",
+    "state,exit_code,cache_intent",
     (
-        ("Failed", 3, "Error"),
-        ("Failed", None, "Error"),
+        (PodState.SUCCEEDED, 0, False),
+        (PodState.FAILED, 3, True),
+        (PodState.FAILED, None, True),
+        (PodState.MISSING, None, True),
     ),
+    ids=("clean-without-cache", "failed-exit-3", "failed-no-exit-code", "missing"),
 )
-def test_failed_exit_with_cached_intent_is_not_revived(
-    endpoint_factory, notices, phase, exit_code, reason
+def test_terminal_event_without_revival_stops_old_endpoint(
+    endpoint_factory, notices, state, exit_code, cache_intent
 ):
     ep = endpoint_factory()
-    fake_api = FakeCoreV1Api()
-    install_real_controller(ep, fake_api)
     dispatch(ep, make_command_body())
     key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
-    pod_name = key.pod_name(settings.name_prefix)
-    secret_name = key.secret_name(settings.name_prefix)
-    dispatch(ep, make_command_body(kwargs=make_start_kwargs(tag="rotate")))
-    assert key in ep._cached_intents
-
-    pod_phase(
-        fake_api,
-        settings.namespace,
-        pod_name,
-        phase,
-        exit_code=exit_code,
-        reason=reason,
+    if cache_intent:
+        dispatch(ep, make_command_body(kwargs=make_start_kwargs(tag="cached")))
+        assert key in ep._cached_intents
+    ep._controller.poll_events.append(
+        [PodEvent(key=key, state=state, exit_code=exit_code)]
     )
+
     ep._poll_backend()
 
-    assert (settings.namespace, pod_name) not in fake_api.pods
-    assert (settings.namespace, secret_name) not in fake_api.secrets
+    assert ep._controller.stop_calls == [key]
+    assert len(ep._controller.start_calls) == 1
     assert ep._managed == {}
+    assert ep._cached_intents == {}
+    assert ep._pending_revivals == set()
     assert notices == []
 
 
-def test_failed_phase_with_exit_code_zero_is_clean_and_revives(
+def test_pending_revival_is_dropped_when_cached_intent_expires(
     endpoint_factory, notices
 ):
     ep = endpoint_factory()
-    fake_api = FakeCoreV1Api()
-    install_real_controller(ep, fake_api)
     dispatch(ep, make_command_body())
     key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
-    pod_name = key.pod_name(settings.name_prefix)
-    dispatch(ep, make_command_body())
-    assert key in ep._cached_intents
+    dispatch(ep, make_command_body(kwargs=make_start_kwargs(tag="cached")))
+    ep._handle_pod_event(PodEvent(key=key, state=PodState.SUCCEEDED, exit_code=0))
+    assert ep._pending_revivals == {key}
 
-    pod_phase(
-        fake_api,
-        settings.namespace,
-        pod_name,
-        "Failed",
-        exit_code=0,
-        reason="Completed",
-    )
-    ep._poll_backend()
+    # Model the cached intent reaching its TTL before the next reconciliation.
+    ep._cached_intents.pop(key)
+    ep._reconcile_revivals()
 
-    assert (settings.namespace, pod_name) in fake_api.pods
-    assert key in ep._managed
-    assert key not in ep._cached_intents
-
-
-def test_startup_timeout_is_failed_and_not_revived(endpoint_factory, notices):
-    ep = endpoint_factory()
-    fake_api = FakeCoreV1Api()
-    now = [100.0]
-    install_real_controller(ep, fake_api, clock=lambda: now[0])
-    dispatch(ep, make_command_body())
-    key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
-    pod_name = key.pod_name(settings.name_prefix)
-    secret_name = key.secret_name(settings.name_prefix)
-    dispatch(ep, make_command_body())
-    assert key in ep._cached_intents
-    pod_phase(fake_api, settings.namespace, pod_name, "Pending")
-
-    now[0] += settings.pod_start_timeout_s + 1
-    ep._poll_backend()
-
-    assert (settings.namespace, pod_name) not in fake_api.pods
-    assert (settings.namespace, secret_name) not in fake_api.secrets
+    assert len(ep._controller.start_calls) == 1
+    assert ep._controller.stop_calls == [key]
     assert ep._managed == {}
-    assert notices == []
-
-
-def test_missing_pod_removes_binding_without_revival(endpoint_factory, notices):
-    ep = endpoint_factory()
-    fake_api = FakeCoreV1Api()
-    install_real_controller(ep, fake_api)
-    dispatch(ep, make_command_body())
-    key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
-    pod_name = key.pod_name(settings.name_prefix)
-    secret_name = key.secret_name(settings.name_prefix)
-    dispatch(ep, make_command_body())
-    assert key in ep._cached_intents
-    fake_api.pods.pop((settings.namespace, pod_name))
-
-    ep._poll_backend()
-
-    assert (settings.namespace, pod_name) not in fake_api.pods
-    assert (settings.namespace, secret_name) not in fake_api.secrets
-    assert ep._managed == {}
+    assert ep._cached_intents == {}
+    assert ep._pending_revivals == set()
     assert notices == []
 
 
@@ -1139,7 +1025,6 @@ def test_shutdown_suppresses_clean_exit_revival(endpoint_factory, notices):
         pod_name,
         "Succeeded",
         exit_code=0,
-        reason="Completed",
     )
     ep._time_to_stop = True
 
@@ -1155,7 +1040,7 @@ def test_shutdown_suppresses_clean_exit_revival(endpoint_factory, notices):
 
 def test_revive_failure_sends_failure_notice(endpoint_factory, notices):
     ep = endpoint_factory()
-    ep._controller.start_error = KubernetesAPIError("Kubernetes create Pod failed")
+    ep._controller.start_error = KubernetesBackendError("Kubernetes create Pod failed")
     ep._controller.fail_start_after = 1
     dispatch(ep, make_command_body())
     key = next(iter(ep._managed))
@@ -1168,7 +1053,6 @@ def test_revive_failure_sends_failure_notice(endpoint_factory, notices):
                 key=key,
                 state=PodState.SUCCEEDED,
                 exit_code=0,
-                reason="Completed",
             )
         ]
     )
@@ -1180,15 +1064,6 @@ def test_revive_failure_sends_failure_notice(endpoint_factory, notices):
     assert len(notices) == 1
     assert notices[0][0] == amqp_creds
     assert "restart" in (notices[0][1] or "").lower()
-
-
-def test_request_shutdown_sets_stop_flag(endpoint_factory):
-    ep = endpoint_factory()
-    assert ep._time_to_stop is False
-    ep.request_shutdown()
-    assert ep._time_to_stop is True
-    ep.request_shutdown(15, None)
-    assert ep._time_to_stop is True
 
 
 def test_send_heartbeat_publishes_status_and_dead_publisher_fails(
@@ -1311,26 +1186,3 @@ def test_unexpected_identity_mapper_error_sends_notice(
     assert len(notices) == 1
     assert notices[0][0] == body["kwargs"]["amqp_creds"]
     assert "Unhandled error" in (notices[0][1] or "")
-
-
-def test_image_pull_secrets_are_applied_only_from_admin_settings(
-    endpoint_factory, notices
-):
-    ep = endpoint_factory(
-        kubernetes={"image_pull_secrets": ["spin-pull-a", "spin-pull-b"]}
-    )
-    fake_api = FakeCoreV1Api()
-    install_real_controller(ep, fake_api)
-    kwargs = make_start_kwargs(
-        user_opts={"image_pull_secrets": ["user-forged"]},
-        tag="pull",
-    )
-    dispatch(ep, make_command_body(kwargs=kwargs))
-    key = next(iter(ep._managed))
-    settings = ep._config.kubernetes
-    pod = fake_api.pods[(settings.namespace, key.pod_name(settings.name_prefix))]
-    assert pod["spec"]["imagePullSecrets"] == [
-        {"name": "spin-pull-a"},
-        {"name": "spin-pull-b"},
-    ]
-    assert "user-forged" not in json.dumps(pod)

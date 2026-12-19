@@ -827,9 +827,7 @@ def _do_register_endpoint(
 ) -> dict:
     if endpoint_class is None:
         endpoint_class = _get_core_endpoint_class(ep_config)
-    multi_user = (
-        True if get_endpoint_manager(ep_config) == "kubernetes" else is_privileged()
-    )
+    multi_user = get_endpoint_manager(ep_config) == "kubernetes" or is_privileged()
     gcc = Client(
         local_compute_services=ep_config.local_compute_services,
         environment=ep_config.environment,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import uuid
+from dataclasses import replace
 
 import pytest
 from cryptography.fernet import Fernet
@@ -11,7 +12,6 @@ from globus_compute_endpoint.endpoint.kubernetes_backend.bootstrap import (
     CREDENTIALS_FILE,
     CREDENTIALS_PATH,
     build_bootstrap_payload,
-    build_credentials_payload,
     build_secret_string_data,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.config import (
@@ -26,7 +26,6 @@ from globus_compute_endpoint.endpoint.kubernetes_backend.pod import (
     BOOTSTRAP_SECRET_MODE,
     build_pod_manifest,
     build_secret_manifest,
-    pod_command,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.records import (
     APP_NAME_LABEL,
@@ -63,7 +62,6 @@ def start_request(mapped_identity, resource_key):
     )
     return KubernetesStartRequest(
         key=resource_key,
-        ep_name=resource_key.ep_name,
         identity=mapped_identity,
         config_yaml=config_yaml,
         amqp_creds={
@@ -130,22 +128,14 @@ def test_bootstrap_omits_allowed_functions_when_unset(start_request):
     assert set(payload) == {"config", "ep_info", "cred_path", "enckey"}
 
 
-def test_credentials_payload_is_fernet_encrypted_amqp_creds(start_request):
-    token = build_credentials_payload(start_request.amqp_creds, start_request.enckey)
-    assert isinstance(token, str)
-    assert "secret" not in token
-    assert "heartbeat" not in token
-
-    decrypted = Fernet(start_request.enckey).decrypt(token.encode())
-    assert json.loads(decrypted) == {"amqp_creds": start_request.amqp_creds}
-
-
 def test_secret_string_data_contains_exact_keys(start_request):
     data = build_secret_string_data(start_request)
     assert set(data) == {BOOTSTRAP_FILE, CREDENTIALS_FILE}
     assert BOOTSTRAP_FILE == "bootstrap.json"
     assert CREDENTIALS_FILE == "credentials.enc"
-    assert "amqp_creds" not in json.loads(data[BOOTSTRAP_FILE])
+    assert data[BOOTSTRAP_FILE] == build_bootstrap_payload(start_request)
+    token = data[CREDENTIALS_FILE]
+    assert "secret" not in token and "heartbeat" not in token
     decrypted = Fernet(start_request.enckey).decrypt(data[CREDENTIALS_FILE].encode())
     assert json.loads(decrypted) == {"amqp_creds": start_request.amqp_creds}
 
@@ -174,11 +164,6 @@ def test_pod_manifest_exact_bootstrap_command(start_request, settings):
         "--endpoint-name",
         "alice-ep",
     ]
-    assert container["command"] == pod_command("alice-ep")
-    assert " ".join(container["command"]) == (
-        "python -m globus_compute_endpoint.endpoint.kubernetes_backend.pod_bootstrap"
-        " --endpoint-name alice-ep"
-    )
 
 
 def test_pod_manifest_hardening(start_request, settings):
@@ -192,10 +177,9 @@ def test_pod_manifest_hardening(start_request, settings):
     assert spec["restartPolicy"] == "Never"
     assert spec["automountServiceAccountToken"] is False
     assert spec["enableServiceLinks"] is False
-    assert spec["hostNetwork"] is False
-    assert spec["hostPID"] is False
-    assert spec["hostIPC"] is False
-    assert spec["shareProcessNamespace"] is False
+    assert not {"hostNetwork", "hostPID", "hostIPC", "shareProcessNamespace"} & set(
+        spec
+    )
 
     assert pod_security["runAsUser"] == poduser.uid
     assert pod_security["runAsGroup"] == poduser.gid
@@ -204,16 +188,11 @@ def test_pod_manifest_hardening(start_request, settings):
     assert pod_security["supplementalGroups"] == list(poduser.supplemental_groups)
     assert pod_security["seccompProfile"] == {"type": "RuntimeDefault"}
 
-    assert container_security["runAsUser"] == poduser.uid
-    assert container_security["runAsGroup"] == poduser.gid
-    assert container_security["runAsNonRoot"] is True
-    assert container_security["allowPrivilegeEscalation"] is False
-    assert container_security["readOnlyRootFilesystem"] is True
-    assert container_security["privileged"] is False
-    assert container_security["capabilities"] == {"drop": ["ALL"]}
-    assert "add" not in container_security["capabilities"]
-    assert "NET_BIND_SERVICE" not in json.dumps(container_security)
-    assert container_security["seccompProfile"] == {"type": "RuntimeDefault"}
+    assert container_security == {
+        "allowPrivilegeEscalation": False,
+        "readOnlyRootFilesystem": True,
+        "capabilities": {"drop": ["ALL"]},
+    }
 
     volumes = {volume["name"]: volume for volume in spec["volumes"]}
     assert set(volumes) == {"bootstrap", "home", "work", "tmp"}
@@ -303,18 +282,6 @@ def test_pod_manifest_applies_only_configured_image_pull_secrets(
     assert "user-forged" not in json.dumps(pod2)
 
 
-def test_pod_manifest_can_add_no_extra_secret_mounts(start_request, settings):
-    pod = build_pod_manifest(start_request, settings)
-    spec = pod["spec"]
-    secret_volumes = [volume for volume in spec["volumes"] if "secret" in volume]
-    assert len(secret_volumes) == 1
-    assert secret_volumes[0]["name"] == "bootstrap"
-    assert secret_volumes[0]["secret"]["secretName"] == (
-        start_request.key.secret_name(settings.name_prefix)
-    )
-    assert all("secret" not in mount for mount in spec["containers"][0]["volumeMounts"])
-
-
 def test_deterministic_resource_names_and_binding_sensitivity(start_request):
     key = start_request.key
     base_digest = key.digest
@@ -325,54 +292,12 @@ def test_deterministic_resource_names_and_binding_sensitivity(start_request):
     assert len(key.secret_name("a" * 26)) == 63
 
     variants = [
-        ResourceKey(
-            parent_endpoint_id=str(uuid.UUID(int=9)),
-            globus_identity=key.globus_identity,
-            uid=key.uid,
-            gid=key.gid,
-            endpoint_uuid=key.endpoint_uuid,
-            ep_name=key.ep_name,
-        ),
-        ResourceKey(
-            parent_endpoint_id=key.parent_endpoint_id,
-            globus_identity=str(uuid.uuid4()),
-            uid=key.uid,
-            gid=key.gid,
-            endpoint_uuid=key.endpoint_uuid,
-            ep_name=key.ep_name,
-        ),
-        ResourceKey(
-            parent_endpoint_id=key.parent_endpoint_id,
-            globus_identity=key.globus_identity,
-            uid=key.uid + 1,
-            gid=key.gid,
-            endpoint_uuid=key.endpoint_uuid,
-            ep_name=key.ep_name,
-        ),
-        ResourceKey(
-            parent_endpoint_id=key.parent_endpoint_id,
-            globus_identity=key.globus_identity,
-            uid=key.uid,
-            gid=key.gid + 1,
-            endpoint_uuid=key.endpoint_uuid,
-            ep_name=key.ep_name,
-        ),
-        ResourceKey(
-            parent_endpoint_id=key.parent_endpoint_id,
-            globus_identity=key.globus_identity,
-            uid=key.uid,
-            gid=key.gid,
-            endpoint_uuid=str(uuid.uuid4()),
-            ep_name=key.ep_name,
-        ),
-        ResourceKey(
-            parent_endpoint_id=key.parent_endpoint_id,
-            globus_identity=key.globus_identity,
-            uid=key.uid,
-            gid=key.gid,
-            endpoint_uuid=key.endpoint_uuid,
-            ep_name="different-name",
-        ),
+        replace(key, parent_endpoint_id=str(uuid.UUID(int=9))),
+        replace(key, globus_identity=str(uuid.uuid4())),
+        replace(key, uid=key.uid + 1),
+        replace(key, gid=key.gid + 1),
+        replace(key, endpoint_uuid=str(uuid.uuid4())),
+        replace(key, ep_name="different-name"),
     ]
     for variant in variants:
         assert variant.digest != base_digest

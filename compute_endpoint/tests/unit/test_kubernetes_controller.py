@@ -4,6 +4,7 @@ import copy
 import json
 import uuid
 from collections import defaultdict
+from unittest import mock
 
 import pytest
 from cryptography.fernet import Fernet
@@ -22,7 +23,7 @@ from globus_compute_endpoint.endpoint.kubernetes_backend.identity_mapper import 
     PodUser,
 )
 from globus_compute_endpoint.endpoint.kubernetes_backend.records import (
-    KubernetesAPIError,
+    KubernetesBackendError,
     KubernetesResourceConflict,
     KubernetesStartRequest,
     PodState,
@@ -203,7 +204,6 @@ def make_request(
 ):
     return KubernetesStartRequest(
         key=key,
-        ep_name=key.ep_name,
         identity=mapped_identity,
         config_yaml=(
             "engine:\n  type: ThreadPoolEngine\n  provider:\n    type: LocalProvider\n"
@@ -223,30 +223,11 @@ def make_request(
     )
 
 
-def pod_phase(
-    fake_api,
-    namespace,
-    pod_name,
-    phase,
-    *,
-    exit_code=None,
-    reason=None,
-    message=None,
-):
+def pod_phase(fake_api, namespace, pod_name, phase, *, exit_code=None):
     pod = fake_api.pods[(namespace, pod_name)]
     pod["status"] = {"phase": phase}
-    if exit_code is not None or reason is not None or message is not None:
-        terminated = {}
-        if exit_code is not None:
-            terminated["exitCode"] = exit_code
-        else:
-            # The client model requires this field; clear it below to exercise
-            # an incomplete status returned by the Kubernetes client.
-            terminated["exitCode"] = 0
-        if reason is not None:
-            terminated["reason"] = reason
-        if message is not None:
-            terminated["message"] = message
+    if exit_code is not None:
+        terminated = {"exitCode": exit_code}
         pod["status"]["containerStatuses"] = [
             {
                 "name": "user-endpoint",
@@ -257,17 +238,25 @@ def pod_phase(
                 "restartCount": 0,
             }
         ]
-        if exit_code is None:
-            model = k8s_client.V1Pod.from_dict(pod)
-            terminated = model.status.container_statuses[0].state.terminated
-            terminated.__dict__["exit_code"] = None
-            fake_api.pods[(namespace, pod_name)] = model
 
 
 def decrypt_secret(secret: dict) -> dict:
     bootstrap = json.loads(secret["stringData"][BOOTSTRAP_FILE])
     token = secret["stringData"][CREDENTIALS_FILE]
     return json.loads(Fernet(bootstrap["enckey"]).decrypt(token.encode()))
+
+
+def test_controller_uses_incluster_config_without_kubeconfig(settings):
+    module = "globus_compute_endpoint.endpoint.kubernetes_backend.controller"
+    with (
+        mock.patch(f"{module}.k8s_config.load_incluster_config") as load_config,
+        mock.patch(f"{module}.k8s_client.CoreV1Api") as core_api,
+    ):
+        controller = KubernetesPodController(settings)
+
+    load_config.assert_called_once_with()
+    core_api.assert_called_once_with()
+    assert controller._core_api is core_api.return_value
 
 
 def test_start_creates_secret_then_pod(controller, fake_api, settings, mapped_identity):
@@ -290,7 +279,12 @@ def test_start_creates_secret_then_pod(controller, fake_api, settings, mapped_id
     assert decrypt_secret(secret) == {"amqp_creds": request.amqp_creds}
     pod = fake_api.pods[(settings.namespace, pod_name)]
     assert pod["spec"]["imagePullSecrets"] == [{"name": "pull-a"}, {"name": "pull-b"}]
-    assert pod["spec"]["containers"][0]["securityContext"]["runAsUser"] == 12345
+    assert (
+        fake_api.pods[(settings.namespace, pod_name)]["spec"]["securityContext"][
+            "runAsUser"
+        ]
+        == 12345
+    )
 
 
 def test_start_refuses_orphan_without_touching_secret(
@@ -328,32 +322,12 @@ def test_update_replaces_secret_without_recreating_pod(
     assert decrypt_secret(secret)["amqp_creds"]["tag"] == "second"
 
 
-def test_update_recreates_missing_pod_and_cleans_up_failed_start(
-    controller, fake_api, settings, mapped_identity
-):
-    key = make_key(mapped_identity)
-    request = make_request(mapped_identity, key)
-    controller.start(request)
-    fake_api.pods.pop((settings.namespace, key.pod_name(settings.name_prefix)))
-    controller.update(request)
-    assert len(fake_api.names_for_op("create_pod")) == 2
-
-    fake_api.pods.pop((settings.namespace, key.pod_name(settings.name_prefix)))
-    fake_api.fail_next["create_pod"].append(FakeApiException(500, "boom"))
-    with pytest.raises(KubernetesAPIError, match="create Pod"):
-        controller.update(request)
-    assert (
-        settings.namespace,
-        key.secret_name(settings.name_prefix),
-    ) not in fake_api.secrets
-
-
 def test_start_cleans_up_secret_when_pod_creation_fails(
     controller, fake_api, settings, mapped_identity
 ):
     fake_api.fail_next["create_pod"].append(FakeApiException(500, "boom"))
     request = make_request(mapped_identity, make_key(mapped_identity))
-    with pytest.raises(KubernetesAPIError):
+    with pytest.raises(KubernetesBackendError):
         controller.start(request)
     assert fake_api.pods == {}
     assert fake_api.secrets == {}
@@ -372,25 +346,12 @@ def test_poll_phases_and_terminal_details(
             fake_api.pods[(settings.namespace, pod_name)]["metadata"][
                 "deletionTimestamp"
             ] = "2026-01-01T00:00:00Z"
-        assert controller.poll()[0].state == phase
+        assert controller.poll() == []
 
     fake_api.pods[(settings.namespace, pod_name)]["metadata"].pop("deletionTimestamp")
-    pod_phase(
-        fake_api,
-        settings.namespace,
-        pod_name,
-        "Failed",
-        exit_code=3,
-        reason="Error",
-        message="failed",
-    )
+    pod_phase(fake_api, settings.namespace, pod_name, "Failed", exit_code=3)
     event = controller.poll()[0]
-    assert (event.state, event.exit_code, event.reason, event.message) == (
-        PodState.FAILED,
-        3,
-        "Error",
-        "failed",
-    )
+    assert (event.state, event.exit_code) == (PodState.FAILED, 3)
     assert event.is_terminal and not event.is_clean_exit
     assert controller.poll() == []
 
@@ -417,11 +378,15 @@ def test_poll_recognizes_succeeded_and_zero_exit_as_clean(
     assert controller.poll()[0].is_clean_exit
 
 
-def test_poll_missing_and_api_error(controller, fake_api, settings, mapped_identity):
+def test_poll_missing_and_api_error(
+    controller, fake_api, settings, mapped_identity, caplog
+):
     key = make_key(mapped_identity)
     controller.start(make_request(mapped_identity, key))
     fake_api.fail_next["read_pod"].append(FakeApiException(500, "boom"))
-    assert controller.poll()[0].state == PodState.UNKNOWN
+    assert controller.poll() == []
+    assert key in controller._created_at
+    assert "Unable to poll Kubernetes Pod" in caplog.text
 
     fake_api.pods.pop((settings.namespace, key.pod_name(settings.name_prefix)))
     event = controller.poll()[0]
@@ -434,9 +399,7 @@ def test_poll_startup_timeout(controller, fake_api, settings, mapped_identity):
     controller._clock = lambda: 0.0
     controller.start(make_request(mapped_identity, key))
     controller._clock = lambda: 11.0
-    event = controller.poll()[0]
-    assert event.state == PodState.FAILED
-    assert event.reason == "StartupTimeout"
+    assert controller.poll()[0].state == PodState.FAILED
 
 
 def test_stop_deletes_resources_and_tolerates_failures(
@@ -460,7 +423,7 @@ def test_api_errors_do_not_expose_response_body(
     controller, fake_api, settings, mapped_identity
 ):
     fake_api.fail_next["read_pod"].append(FakeApiException(500, "credentials in body"))
-    with pytest.raises(KubernetesAPIError) as exc_info:
+    with pytest.raises(KubernetesBackendError) as exc_info:
         controller.start(make_request(mapped_identity, make_key(mapped_identity)))
     assert "HTTP 500" in str(exc_info.value)
     assert "credentials in body" not in str(exc_info.value)

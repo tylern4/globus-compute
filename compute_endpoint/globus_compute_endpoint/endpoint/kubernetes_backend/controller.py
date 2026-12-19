@@ -10,11 +10,9 @@ from kubernetes import config as k8s_config
 from .config import KubernetesSettings
 from .pod import build_pod_manifest, build_secret_manifest
 from .records import (
-    KubernetesAPIError,
     KubernetesBackendError,
     KubernetesResourceConflict,
     KubernetesStartRequest,
-    KubernetesUnavailable,
     PodEvent,
     PodState,
     ResourceKey,
@@ -55,14 +53,11 @@ class KubernetesPodController:
                 k8s_config.load_incluster_config()
             self._core_api = k8s_client.CoreV1Api()
         except Exception as e:
-            raise KubernetesUnavailable(
+            raise KubernetesBackendError(
                 f"Unable to configure the Kubernetes client ({type(e).__name__})"
             ) from e
 
     def start(self, request: KubernetesStartRequest) -> None:
-        if request.key in self._created_at:
-            return self.update(request)
-
         key = request.key
         if self._read_pod(key) is not None:
             raise KubernetesResourceConflict(
@@ -87,27 +82,8 @@ class KubernetesPodController:
     def update(self, request: KubernetesStartRequest) -> None:
         """Refresh credentials without recreating a running Pod."""
         key = request.key
-        if key not in self._created_at:
-            return self.start(request)
-
-        pod = self._read_pod(key)
         secret_manifest = build_secret_manifest(request, self.settings)
-        pod_manifest = build_pod_manifest(request, self.settings)
         self._upsert_secret(secret_manifest, key)
-
-        if pod is None:
-            try:
-                self._create_pod(pod_manifest)
-            except Exception:
-                self._delete_secret(key)
-                raise
-            self._created_at[key] = self._clock()
-            log.info(
-                "Recreated missing Kubernetes user endpoint Pod %s",
-                key.pod_name(self.settings.name_prefix),
-            )
-            return
-
         log.info(
             "Refreshed credentials for Kubernetes Pod %s",
             key.pod_name(self.settings.name_prefix),
@@ -118,22 +94,16 @@ class KubernetesPodController:
         for key, created_at in list(self._created_at.items()):
             try:
                 pod = self._read_pod(key)
-            except KubernetesBackendError as e:
-                events.append(
-                    PodEvent(
-                        key=key,
-                        state=PodState.UNKNOWN,
-                        reason="APIError",
-                        message=str(e),
-                    )
+            except KubernetesBackendError:
+                log.warning(
+                    "Unable to poll Kubernetes Pod %s",
+                    key.pod_name(self.settings.name_prefix),
                 )
                 continue
 
             if pod is None:
                 self._created_at.pop(key, None)
-                events.append(
-                    PodEvent(key=key, state=PodState.MISSING, reason="NotFound")
-                )
+                events.append(PodEvent(key=key, state=PodState.MISSING))
                 continue
 
             state = self._pod_state(pod)
@@ -142,30 +112,18 @@ class KubernetesPodController:
                 and self._clock() - created_at > self.settings.pod_start_timeout_s
             ):
                 self._created_at.pop(key, None)
-                events.append(
-                    PodEvent(
-                        key=key,
-                        state=PodState.FAILED,
-                        reason="StartupTimeout",
-                        message="Pod did not leave Pending within the timeout",
-                    )
-                )
+                events.append(PodEvent(key=key, state=PodState.FAILED))
                 continue
 
             if state in (PodState.SUCCEEDED, PodState.FAILED):
                 self._created_at.pop(key, None)
-                exit_code, reason, message = self._termination_details(pod)
                 events.append(
                     PodEvent(
                         key=key,
                         state=state,
-                        exit_code=exit_code,
-                        reason=reason,
-                        message=message,
+                        exit_code=self._termination_exit_code(pod),
                     )
                 )
-            else:
-                events.append(PodEvent(key=key, state=state))
         return events
 
     def stop(self, key: ResourceKey) -> None:
@@ -273,28 +231,20 @@ class KubernetesPodController:
             return PodState.UNKNOWN
 
     @staticmethod
-    def _termination_details(
-        pod: dict,
-    ) -> tuple[int | None, str | None, str | None]:
+    def _termination_exit_code(pod: dict) -> int | None:
         statuses = (pod.get("status") or {}).get("container_statuses") or []
         if not statuses:
-            return None, None, None
+            return None
         container_status = statuses[0]
         terminated = (container_status.get("state") or {}).get("terminated")
         if terminated is None:
             terminated = (container_status.get("last_state") or {}).get("terminated")
-        if terminated is None:
-            return None, container_status.get("reason"), None
-        return (
-            terminated.get("exit_code"),
-            terminated.get("reason"),
-            terminated.get("message"),
-        )
+        return terminated.get("exit_code") if terminated is not None else None
 
     @staticmethod
-    def _api_error(operation: str, exc: Exception) -> KubernetesAPIError:
+    def _api_error(operation: str, exc: Exception) -> KubernetesBackendError:
         status = getattr(exc, "status", None)
         suffix = f" [HTTP {status}]" if status is not None else ""
-        return KubernetesAPIError(
+        return KubernetesBackendError(
             f"Kubernetes {operation} failed ({type(exc).__name__}){suffix}"
         )

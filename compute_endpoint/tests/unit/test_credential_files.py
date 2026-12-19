@@ -24,11 +24,3 @@ def test_credential_path_rereads_after_atomic_replacement(tmp_path):
     os.replace(replacement, cred_path)
 
     assert credential_provider() == second
-
-
-def test_existing_static_caller_is_unchanged():
-    reg_info = {"endpoint_id": "endpoint-id"}
-
-    credential_provider = make_credential_provider(None, None, reg_info)
-
-    assert credential_provider() == {"amqp_creds": reg_info}

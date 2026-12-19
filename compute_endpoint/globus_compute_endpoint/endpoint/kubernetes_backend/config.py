@@ -84,14 +84,11 @@ class KubernetesEndpointConfig(CoreEndpointConfig):
 
         super().__init__(**kwargs)
 
-        if isinstance(kubernetes, KubernetesSettings):
-            settings = kubernetes
-        elif kubernetes is None:
-            settings = KubernetesSettings()
-        elif isinstance(kubernetes, t.Mapping):
-            settings = KubernetesSettings(**dict(kubernetes))
-        else:  # pragma: no cover - validate_call should prevent this
-            raise TypeError("kubernetes must be a mapping or KubernetesSettings")
+        settings = (
+            kubernetes
+            if isinstance(kubernetes, KubernetesSettings)
+            else KubernetesSettings(**dict(kubernetes or {}))
+        )
 
         self.kubernetes = settings
         self.endpoint_manager = "kubernetes"

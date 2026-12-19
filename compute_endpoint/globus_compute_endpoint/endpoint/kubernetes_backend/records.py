@@ -19,16 +19,8 @@ class KubernetesBackendError(RuntimeError):
     """A user endpoint lifecycle operation failed."""
 
 
-class KubernetesUnavailable(KubernetesBackendError):
-    """The Kubernetes client could not be initialized."""
-
-
 class KubernetesResourceConflict(KubernetesBackendError):
     """A resource name is already occupied; this prototype does not adopt it."""
-
-
-class KubernetesAPIError(KubernetesBackendError):
-    """Kubernetes rejected or failed to complete an API operation."""
 
 
 @dataclass(frozen=True)
@@ -92,8 +84,6 @@ class PodEvent:
     key: ResourceKey
     state: PodState
     exit_code: int | None = None
-    reason: str | None = None
-    message: str | None = None
 
     @property
     def is_terminal(self) -> bool:
@@ -109,7 +99,6 @@ class PodEvent:
 @dataclass(frozen=True)
 class KubernetesStartRequest:
     key: ResourceKey
-    ep_name: str
     identity: KubernetesMappedIdentity
     config_yaml: str
     amqp_creds: dict
@@ -127,7 +116,6 @@ class KubernetesStartIntent:
     """Cached command arguments used for one clean-exit revival."""
 
     key: ResourceKey
-    ep_name: str
     identity: KubernetesMappedIdentity
     user_opts: dict
     user_runtime: dict

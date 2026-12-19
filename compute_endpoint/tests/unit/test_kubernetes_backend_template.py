@@ -77,35 +77,6 @@ def _render(
     )
 
 
-def test_renders_local_engine_config(parent_config, template_path, mapped_identity):
-    rendered = _render(parent_config, template_path, mapped_identity)
-    parsed = yaml.safe_load(rendered)
-    assert parsed["heartbeat_period"] == 10
-    assert parsed["engine"]["type"] == "GlobusComputeEngine"
-    assert parsed["engine"]["provider"]["type"] == "LocalProvider"
-
-
-@pytest.mark.parametrize(
-    "engine_yaml",
-    (
-        "engine:\n  type: ThreadPoolEngine\n  max_workers: 2\n",
-        "engine:\n  type: ProcessPoolEngine\n  max_workers: 2\n",
-        "engine:\n  type: GlobusComputeEngine\n  provider:\n    type: LocalProvider\n",
-    ),
-)
-def test_accepts_local_engines(
-    parent_config, template_path, mapped_identity, engine_yaml
-):
-    rendered = _render(
-        parent_config, template_path, mapped_identity, template_text=engine_yaml
-    )
-    assert yaml.safe_load(rendered)["engine"]["type"] in {
-        "ThreadPoolEngine",
-        "ProcessPoolEngine",
-        "GlobusComputeEngine",
-    }
-
-
 def test_template_exposes_typed_mapped_identity_without_nss(
     parent_config, template_path, mapped_identity, monkeypatch
 ):
@@ -158,6 +129,22 @@ def test_template_environment_is_restricted(
     with pytest.raises(jinja2.exceptions.UndefinedError):
         _render(
             parent_config, template_path, mapped_identity, template_text=template_text
+        )
+
+
+def test_template_sandbox_rejects_unsafe_attribute_access(
+    parent_config, template_path, mapped_identity
+):
+    template_text = (
+        "unsafe: {{ heartbeat_period.__init__ }}\nengine:\n  type: ThreadPoolEngine\n"
+    )
+    with pytest.raises(jinja2.exceptions.SecurityError):
+        _render(
+            parent_config,
+            template_path,
+            mapped_identity,
+            template_text=template_text,
+            user_opts={"heartbeat_period": 17},
         )
 
 

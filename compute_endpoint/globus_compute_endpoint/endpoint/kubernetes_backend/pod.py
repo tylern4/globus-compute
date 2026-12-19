@@ -80,14 +80,7 @@ def pod_environment(key: ResourceKey, settings: KubernetesSettings) -> list[dict
         {"name": "HOME", "value": settings.home_path},
         {"name": "USER", "value": f"poduser-{key.uid}"},
         {"name": "TMPDIR", "value": settings.tmp_path},
-        {
-            "name": "PATH",
-            "value": "/usr/local/bin:/usr/bin:/bin",
-        },
-        {
-            "name": "GLOBUS_COMPUTE_ENDPOINT_NAME",
-            "value": key.ep_name,
-        },
+        {"name": "PATH", "value": "/usr/local/bin:/usr/bin:/bin"},
         {"name": "PYTHONUNBUFFERED", "value": "1"},
     ]
 
@@ -111,14 +104,9 @@ def build_pod_manifest(
     env = pod_environment(key, settings)
 
     container_security_context = {
-        "runAsUser": poduser.uid,
-        "runAsGroup": poduser.gid,
-        "runAsNonRoot": True,
         "allowPrivilegeEscalation": False,
         "readOnlyRootFilesystem": True,
-        "privileged": False,
         "capabilities": {"drop": ["ALL"]},
-        "seccompProfile": {"type": "RuntimeDefault"},
     }
 
     pod_security_context = {
@@ -135,7 +123,7 @@ def build_pod_manifest(
         "name": CONTAINER_NAME,
         "image": settings.image,
         "imagePullPolicy": settings.image_pull_policy,
-        "command": pod_command(request.ep_name),
+        "command": pod_command(key.ep_name),
         "workingDir": settings.work_path,
         "env": env,
         "securityContext": container_security_context,
@@ -149,9 +137,6 @@ def build_pod_manifest(
             {"name": WORK_VOLUME_NAME, "mountPath": settings.work_path},
             {"name": TMP_VOLUME_NAME, "mountPath": settings.tmp_path},
         ],
-        "stdin": False,
-        "stdinOnce": False,
-        "tty": False,
     }
     resources = _resource_requirements(settings)
     if resources:
@@ -170,10 +155,6 @@ def build_pod_manifest(
             "restartPolicy": "Never",
             "automountServiceAccountToken": False,
             "enableServiceLinks": False,
-            "hostNetwork": False,
-            "hostPID": False,
-            "hostIPC": False,
-            "shareProcessNamespace": False,
             "terminationGracePeriodSeconds": settings.pod_termination_grace_period_s,
             "securityContext": pod_security_context,
             "containers": [container],

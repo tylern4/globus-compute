@@ -210,9 +210,7 @@ def test_load_manager_endpoint_config_full(get_random_of_datatype):
 
 @pytest.mark.parametrize("endpoint_manager", (None, "posix"))
 def test_posix_selection_does_not_import_kubernetes(mocker, endpoint_manager):
-    import_module = mocker.patch(
-        "globus_compute_endpoint.endpoint.config.utils.importlib.import_module"
-    )
+    import_module = mocker.patch("builtins.__import__", wraps=__import__)
     config = {}
     if endpoint_manager is not None:
         config["endpoint_manager"] = endpoint_manager
@@ -220,33 +218,40 @@ def test_posix_selection_does_not_import_kubernetes(mocker, endpoint_manager):
     conf = load_config_yaml(yaml.safe_dump(config))
 
     assert type(conf) is CoreEndpointConfig
-    import_module.assert_not_called()
+    assert not any(
+        call.args[0] == "globus_compute_endpoint.endpoint.kubernetes_backend.config"
+        for call in import_module.call_args_list
+    )
 
 
 def test_kubernetes_selection_lazily_loads_config(mocker):
     class FakeKubernetesEndpointConfig(CoreEndpointConfig):
         endpoint_manager = "kubernetes"
 
-    kubernetes_config = mock.Mock(KubernetesEndpointConfig=FakeKubernetesEndpointConfig)
-    import_module = mocker.patch(
-        "globus_compute_endpoint.endpoint.config.utils.importlib.import_module",
-        return_value=kubernetes_config,
-    )
+    real_import = __import__
+
+    def load_fake_config(name, *args, **kwargs):
+        if name == "globus_compute_endpoint.endpoint.kubernetes_backend.config":
+            return mock.Mock(KubernetesEndpointConfig=FakeKubernetesEndpointConfig)
+        return real_import(name, *args, **kwargs)
+
+    mocker.patch("builtins.__import__", side_effect=load_fake_config)
 
     conf = load_config_yaml("endpoint_manager: kubernetes")
 
     assert type(conf) is FakeKubernetesEndpointConfig
     assert conf.endpoint_manager == "kubernetes"
-    import_module.assert_called_once_with(
-        "globus_compute_endpoint.endpoint.kubernetes_backend.config"
-    )
 
 
 def test_kubernetes_config_import_failure_has_install_hint(mocker):
-    mocker.patch(
-        "globus_compute_endpoint.endpoint.config.utils.importlib.import_module",
-        side_effect=ModuleNotFoundError("No module named 'kubernetes'"),
-    )
+    real_import = __import__
+
+    def fail_kubernetes_import(name, *args, **kwargs):
+        if name == "globus_compute_endpoint.endpoint.kubernetes_backend.config":
+            raise ModuleNotFoundError("No module named 'kubernetes'")
+        return real_import(name, *args, **kwargs)
+
+    mocker.patch("builtins.__import__", side_effect=fail_kubernetes_import)
 
     with pytest.raises(ClickException) as exc_info:
         load_config_yaml("endpoint_manager: kubernetes")

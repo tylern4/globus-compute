@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import contextlib
 import gc
-import importlib
 import json
 import logging
 import os
@@ -918,8 +917,8 @@ def _start_core_endpoint(
         endpoint_class = CoreEndpoint
         if getattr(ep_config, "endpoint_manager", "posix") == "kubernetes":
             try:
-                kubernetes_endpoint = importlib.import_module(
-                    "globus_compute_endpoint.endpoint.kubernetes_endpoint"
+                from globus_compute_endpoint.endpoint.kubernetes_endpoint import (
+                    KubernetesEndpoint,
                 )
             except ImportError as err:
                 raise ClickException(
@@ -927,7 +926,7 @@ def _start_core_endpoint(
                     "dependencies with `pip install "
                     "'globus-compute-endpoint[kubernetes]'`."
                 ) from err
-            endpoint_class = kubernetes_endpoint.KubernetesEndpoint
+            endpoint_class = KubernetesEndpoint
             multi_user = True
         else:
             multi_user = is_privileged()

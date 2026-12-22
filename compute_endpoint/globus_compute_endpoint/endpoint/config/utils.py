@@ -127,10 +127,11 @@ def load_config_yaml(config_str: str) -> UserEndpointConfig | CoreEndpointConfig
     endpoint_manager = config_dict.pop("endpoint_manager", "posix")
     if engine_dict is None and endpoint_manager == "kubernetes":
         try:
-            kubernetes_config = importlib.import_module(
-                "globus_compute_endpoint.endpoint.kubernetes_backend.config"
+            from globus_compute_endpoint.endpoint.kubernetes_backend.config import (
+                KubernetesEndpointConfig,
             )
-            ConfigClass = kubernetes_config.KubernetesEndpointConfig
+
+            ConfigClass = KubernetesEndpointConfig
         except ImportError as err:
             raise ClickException(
                 "Unable to load Kubernetes endpoint support. Install the optional "

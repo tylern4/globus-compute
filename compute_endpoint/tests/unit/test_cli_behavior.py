@@ -383,12 +383,15 @@ def test_default_endpoint_class_does_not_import_kubernetes(
     mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
     mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
     mocker.patch(f"{_MOCK_BASE}is_privileged", return_value=False)
-    import_module = mocker.patch(f"{_MOCK_BASE}importlib.import_module")
+    import_module = mocker.patch("builtins.__import__", wraps=__import__)
 
     cli._start_core_endpoint(ep_dir=ep_dir, endpoint_uuid=None)
 
     mock_cep.start.assert_called_once()
-    import_module.assert_not_called()
+    assert not any(
+        call.args[0] == "globus_compute_endpoint.endpoint.kubernetes_endpoint"
+        for call in import_module.call_args_list
+    )
 
 
 def test_kubernetes_endpoint_import_failure_has_install_hint(
@@ -399,10 +402,14 @@ def test_kubernetes_endpoint_import_failure_has_install_hint(
     config.endpoint_manager = "kubernetes"
     mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
     mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
-    mocker.patch(
-        f"{_MOCK_BASE}importlib.import_module",
-        side_effect=ModuleNotFoundError("No module named 'kubernetes'"),
-    )
+    real_import = __import__
+
+    def fail_kubernetes_import(name, *args, **kwargs):
+        if name == "globus_compute_endpoint.endpoint.kubernetes_endpoint":
+            raise ModuleNotFoundError("No module named 'kubernetes'")
+        return real_import(name, *args, **kwargs)
+
+    mocker.patch("builtins.__import__", side_effect=fail_kubernetes_import)
 
     with pytest.raises(ClickException) as exc_info:
         cli._start_core_endpoint(ep_dir=ep_dir, endpoint_uuid=None)
@@ -440,16 +447,16 @@ def test_kubernetes_start_uses_backend(
     mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
     kubernetes_endpoint = mocker.Mock()
     kubernetes_endpoint.return_value = kubernetes_endpoint
-    import_module = mocker.patch(
-        f"{_MOCK_BASE}importlib.import_module",
-        return_value=mocker.Mock(KubernetesEndpoint=kubernetes_endpoint),
-    )
+    real_import = __import__
+
+    def load_fake_endpoint(name, *args, **kwargs):
+        if name == "globus_compute_endpoint.endpoint.kubernetes_endpoint":
+            return mock.Mock(KubernetesEndpoint=kubernetes_endpoint)
+        return real_import(name, *args, **kwargs)
+
+    mocker.patch("builtins.__import__", side_effect=load_fake_endpoint)
 
     cli._start_core_endpoint(ep_dir=ep_dir, endpoint_uuid=None)
-
-    import_module.assert_called_once_with(
-        "globus_compute_endpoint.endpoint.kubernetes_endpoint"
-    )
     kubernetes_endpoint.assert_called_once()
     kubernetes_endpoint.start.assert_called_once()
     mock_cep.assert_not_called()
@@ -469,10 +476,14 @@ def test_kubernetes_start_requires_email(
     mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
     mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
     mocker.patch(f"{_MOCK_BASE}is_privileged", return_value=privileged)
-    mocker.patch(
-        f"{_MOCK_BASE}importlib.import_module",
-        return_value=mocker.Mock(KubernetesEndpoint=mocker.Mock()),
-    )
+    real_import = __import__
+
+    def load_fake_endpoint(name, *args, **kwargs):
+        if name == "globus_compute_endpoint.endpoint.kubernetes_endpoint":
+            return mock.Mock(KubernetesEndpoint=mock.Mock())
+        return real_import(name, *args, **kwargs)
+
+    mocker.patch("builtins.__import__", side_effect=load_fake_endpoint)
 
     with pytest.raises(ClickException, match="require a contact email"):
         cli._start_core_endpoint(ep_dir=ep_dir, endpoint_uuid=None)

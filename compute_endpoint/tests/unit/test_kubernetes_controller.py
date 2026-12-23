@@ -384,7 +384,9 @@ def test_start_replaces_managed_terminal_pod(
 
     controller.start(request)
 
-    assert len(fake_api.names_for_op("delete_pod")) == 1
+    delete_calls = fake_api.names_for_op("delete_pod")
+    assert len(delete_calls) == 1
+    assert delete_calls[0][3] == 0
     assert len(fake_api.names_for_op("replace_secret")) == 1
     assert len(fake_api.names_for_op("create_pod")) == 2
     assert request.key in controller._created_at
@@ -633,6 +635,9 @@ def test_stop_deletes_resources_and_tolerates_failures(
     controller.stop(key)
     assert fake_api.pods == {}
     assert fake_api.secrets == {}
+    assert fake_api.names_for_op("delete_pod")[0][3] == (
+        settings.pod_delete_grace_period_s
+    )
 
     controller.start(make_request(mapped_identity, key))
     pod_phase(

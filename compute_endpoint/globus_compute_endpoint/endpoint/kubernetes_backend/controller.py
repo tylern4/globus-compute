@@ -81,7 +81,7 @@ class KubernetesPodController:
                 raise KubernetesResourceConflict(
                     "A Pod with this resource key already exists; refusing adoption"
                 )
-            self._delete_pod(key)
+            self._delete_pod(key, grace_period_seconds=0)
             if self._read_pod(key) is not None:
                 raise KubernetesResourceConflict(
                     "An existing managed Pod with this resource key is still"
@@ -289,13 +289,20 @@ class KubernetesPodController:
         except Exception as e:
             raise self._api_error("list Pods", e) from e
 
-    def _delete_pod(self, key: ResourceKey) -> None:
+    def _delete_pod(
+        self, key: ResourceKey, *, grace_period_seconds: int | None = None
+    ) -> None:
         name = key.pod_name(self.settings.name_prefix)
+        grace_period = (
+            self.settings.pod_delete_grace_period_s
+            if grace_period_seconds is None
+            else grace_period_seconds
+        )
         try:
             self._core_api.delete_namespaced_pod(
                 name=name,
                 namespace=self.settings.namespace,
-                grace_period_seconds=self.settings.pod_delete_grace_period_s,
+                grace_period_seconds=grace_period,
                 propagation_policy="Background",
                 _request_timeout=_API_REQUEST_TIMEOUT,
             )

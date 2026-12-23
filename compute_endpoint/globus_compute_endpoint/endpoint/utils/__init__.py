@@ -312,14 +312,25 @@ def make_credential_provider(
     connection information for the task, result, and heartbeat queues.
     """
     if cred_path is not None:
+        if cred_fd is not None:
+            raise ValueError(
+                "Credential file descriptor and path are mutually exclusive"
+            )
+        if not key:
+            raise ValueError("Missing required encryption key")
+
         from cryptography.fernet import Fernet
 
+        fernet = Fernet(key)
         _cred_path = _os.fspath(cred_path)
 
         def _credential_provider() -> dict:
             with open(_cred_path, "rb") as cred_f:
                 encrypted = cred_f.read()
-            return json.loads(Fernet(key).decrypt(encrypted))
+            creds = json.loads(fernet.decrypt(encrypted))
+            if not creds:
+                raise ValueError("Credentials empty or not written")
+            return creds
 
     # The non-"else" branches are only required so long as we support pre-"credential
     # refreshing" CEPs.  The clock starts ticking from Sep, 2026.

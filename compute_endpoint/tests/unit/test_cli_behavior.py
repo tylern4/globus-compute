@@ -43,6 +43,9 @@ from globus_compute_endpoint.endpoint.config import (
 from globus_compute_endpoint.endpoint.config.utils import load_config_yaml
 from globus_compute_endpoint.endpoint.endpoint import Endpoint
 from globus_compute_endpoint.endpoint.identity_mapper import MappedPosixIdentity
+from globus_compute_endpoint.endpoint.kubernetes_backend.config import (
+    KubernetesEndpointConfig,
+)
 from globus_compute_endpoint.exceptions import MessageSystemExit
 from globus_compute_sdk import Client
 from globus_compute_sdk.sdk.auth.auth_client import ComputeAuthClient
@@ -398,8 +401,9 @@ def test_kubernetes_endpoint_import_failure_has_install_hint(
     mocker, mock_command_ensure, make_core_endpoint_dir, mock_client
 ):
     ep_dir = make_core_endpoint_dir()
-    config = CoreEndpointConfig(email="admin@example.com")
-    config.endpoint_manager = "kubernetes"
+    config = KubernetesEndpointConfig(
+        email="admin@example.com", kubernetes={"image": "endpoint:latest"}
+    )
     mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
     mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
     real_import = __import__
@@ -433,7 +437,7 @@ def test_posix_start_requires_multi_user_support(
     mock_client.register_endpoint.assert_not_called()
 
 
-def test_kubernetes_start_uses_backend(
+def test_kubernetes_start_uses_backend_without_pyprctl(
     mocker,
     mock_command_ensure,
     make_core_endpoint_dir,
@@ -441,10 +445,11 @@ def test_kubernetes_start_uses_backend(
     mock_cep,
 ):
     ep_dir = make_core_endpoint_dir()
-    config = CoreEndpointConfig(email="admin@example.com")
-    config.endpoint_manager = "kubernetes"
+    config = KubernetesEndpointConfig(
+        email="admin@example.com", kubernetes={"image": "endpoint:latest"}
+    )
     mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
-    mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", False)
     kubernetes_endpoint = mocker.Mock()
     kubernetes_endpoint.return_value = kubernetes_endpoint
     real_import = __import__
@@ -471,10 +476,9 @@ def test_kubernetes_start_requires_email(
     privileged,
 ):
     ep_dir = make_core_endpoint_dir()
-    config = CoreEndpointConfig()
-    config.endpoint_manager = "kubernetes"
+    config = KubernetesEndpointConfig(kubernetes={"image": "endpoint:latest"})
     mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
-    mocker.patch(f"{_MOCK_BASE}_has_multi_user", True)
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", False)
     mocker.patch(f"{_MOCK_BASE}is_privileged", return_value=privileged)
     real_import = __import__
 
@@ -655,6 +659,82 @@ def test_start_user_ep_forwards_cred_path(
     make_credential_provider.assert_called_once_with(
         None, enckey, reg_info, cred_path=cred_path
     )
+
+
+@pytest.mark.parametrize("failure_stage", ("config", "endpoint"))
+def test_start_user_ep_reports_failures_with_encrypted_credentials(
+    mocker,
+    run_line,
+    mock_ep,
+    mock_load_config_yaml,
+    make_endpoint_dir,
+    ep_name,
+    mock_send_endpoint_startup_failure_to_amqp,
+    failure_stage,
+):
+    reg_info = {"endpoint_id": str(uuid.uuid4())}
+    make_credential_provider = mocker.patch(
+        f"{_MOCK_BASE}make_credential_provider",
+        return_value=lambda: {"amqp_creds": reg_info},
+    )
+    if failure_stage == "config":
+        mock_load_config_yaml.side_effect = RuntimeError("invalid rendered config")
+    else:
+        mock_ep.start_endpoint.side_effect = RuntimeError("endpoint failed")
+    stdin = json.dumps(
+        {
+            "config": "engine config",
+            "ep_info": {},
+            "cred_path": "/run/compute/credentials",
+            "enckey": "encryption-key",
+        }
+    )
+
+    make_endpoint_dir()
+    run_line(f"_start-user-endpoint {ep_name}", assert_exit_code=1, stdin=stdin)
+
+    make_credential_provider.assert_called_once_with(
+        None, "encryption-key", None, cred_path="/run/compute/credentials"
+    )
+    if failure_stage == "config":
+        mock_ep.start_endpoint.assert_not_called()
+    else:
+        mock_ep.start_endpoint.assert_called_once()
+    mock_send_endpoint_startup_failure_to_amqp.assert_called_once()
+    assert mock_send_endpoint_startup_failure_to_amqp.call_args.args[0] == reg_info
+
+
+def test_start_user_ep_credential_read_error_does_not_mask_config_error(
+    mocker,
+    run_line,
+    mock_ep,
+    mock_load_config_yaml,
+    make_endpoint_dir,
+    ep_name,
+    mock_send_endpoint_startup_failure_to_amqp,
+):
+    mocker.patch(
+        f"{_MOCK_BASE}make_credential_provider",
+        return_value=mock.Mock(side_effect=ValueError("corrupt ciphertext")),
+    )
+    mock_load_config_yaml.side_effect = ClickException("invalid rendered config")
+    stdin = json.dumps(
+        {
+            "config": "engine config",
+            "ep_info": {},
+            "cred_path": "/run/compute/credentials",
+            "enckey": "encryption-key",
+        }
+    )
+    make_endpoint_dir()
+
+    result = run_line(
+        f"_start-user-endpoint {ep_name}", assert_exit_code=1, stdin=stdin
+    )
+
+    assert "invalid rendered config" in result.stderr
+    assert "corrupt ciphertext" not in result.stderr
+    mock_send_endpoint_startup_failure_to_amqp.assert_not_called()
 
 
 @pytest.mark.parametrize("fn_count", range(-1, 5))
@@ -921,6 +1001,20 @@ def test__do_register_endpoint_multi_user_kwarg_without_privileges(
 
     _, kwargs = mock_client.register_endpoint.call_args
     assert kwargs["multi_user"] is True
+
+
+def test_get_metadata_falls_back_when_uid_has_no_passwd_entry(
+    mocker, make_core_endpoint_dir
+):
+    ep_dir = make_core_endpoint_dir()
+    mocker.patch(
+        "globus_compute_endpoint.endpoint.core_endpoint.pwd.getpwuid",
+        side_effect=KeyError(os.getuid()),
+    )
+
+    metadata = cli.CoreEndpoint.get_metadata(ep_dir, CoreEndpointConfig())
+
+    assert metadata["local_user"] == f"poduser-{os.getuid()}"
 
 
 def test__do_register_endpoint_handles_network_error_scriptably(
@@ -1196,6 +1290,78 @@ def test_configure_ep_public_visible_by_default(
 
     assert exp_public is ("public" in conf_dict)
     assert exp_public is (conf_dict.get("public") is True)
+
+
+@pytest.mark.parametrize("config_option", ("core-config", "manager-config"))
+def test_configure_kubernetes_without_multi_user_support(
+    mocker, run_line, gc_dir, ep_name, config_option
+):
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", False)
+    config_path = gc_dir / f"{config_option}.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "endpoint_manager": "kubernetes",
+                "kubernetes": {"image": "endpoint:latest"},
+            }
+        )
+    )
+    identity_mapping_path = gc_dir / "kubernetes-identity-mapping.json"
+    identity_mapping_path.write_text(
+        json.dumps(
+            {
+                "mappings": [
+                    {
+                        "globus_identity": str(uuid.uuid4()),
+                        "poduser": {"uid": 1000, "gid": 1000},
+                    }
+                ]
+            }
+        )
+    )
+
+    run_line(
+        [
+            "configure",
+            ep_name,
+            f"--{config_option}",
+            str(config_path),
+            "--multi-user",
+            "true",
+            "--contact-email",
+            "admin@example.com",
+            "--id-mapping-config",
+            str(identity_mapping_path),
+        ]
+    )
+
+    configured = yaml.safe_load((gc_dir / ep_name / "config.yaml").read_text())
+    assert configured["endpoint_manager"] == "kubernetes"
+    assert configured["kubernetes"]["image"] == "endpoint:latest"
+    assert configured["email"] == "admin@example.com"
+    assert pathlib.Path(configured["identity_mapping_config_path"]).exists()
+
+
+@pytest.mark.parametrize("config_text", (None, "endpoint_manager: posix\n"))
+def test_configure_posix_requires_multi_user_support_without_kubernetes_import(
+    mocker, run_line, gc_dir, ep_name, config_text
+):
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", False)
+    import_module = mocker.patch("builtins.__import__", wraps=__import__)
+    args = ["configure", ep_name]
+    if config_text is not None:
+        config_path = gc_dir / "posix-config.yaml"
+        config_path.write_text(config_text)
+        args.extend(("--core-config", str(config_path)))
+
+    result = run_line(args, assert_exit_code=1)
+
+    assert "Compute endpoints are not supported on this system" in result.stderr
+    assert not (gc_dir / ep_name).exists()
+    assert not any(
+        call.args[0] == "globus_compute_endpoint.endpoint.kubernetes_backend.config"
+        for call in import_module.call_args_list
+    )
 
 
 def test_configure_ep_manager_config_deprecated(
@@ -2276,6 +2442,52 @@ def test__do_render_user_config_checks_template_capable(
             user_runtime_file=None,
             mapped_identity_file=None,
         )
+
+
+def test__do_render_user_config_uses_kubernetes_renderer(
+    mocker, make_core_endpoint_dir, capsys
+):
+    ep_dir = make_core_endpoint_dir()
+    config = KubernetesEndpointConfig(
+        kubernetes={
+            "image": "endpoint:latest",
+            "home_path": "/home/poduser",
+            "tmp_path": "/scratch",
+        }
+    )
+    mocker.patch(f"{_MOCK_BASE}get_config", return_value=config)
+    posix_renderer = mocker.patch(f"{_MOCK_BASE}render_config_user_template")
+    mocker.patch(
+        f"{_MOCK_BASE}pwd.getpwuid",
+        side_effect=AssertionError("Kubernetes rendering must not use NSS"),
+    )
+    template_path = ep_dir / "kubernetes-template.yaml.j2"
+    template_path.write_text(
+        "pod_user: {{ mapped_identity.local.uname }}\n"
+        "home: {{ _GC.env.HOME }}\n"
+        "temporary: {{ _GC.env.TMPDIR }}\n"
+        "host_only: {{ _GC.env.HOST_ONLY | default('not-exposed') }}\n"
+    )
+
+    with mock.patch.dict(os.environ, {"HOST_ONLY": "host-secret"}):
+        _do_render_user_config(
+            parent_ep_dir=ep_dir,
+            template_file=template_path.open(),
+            user_options_file=None,
+            user_schema_file=None,
+            parent_config_file=None,
+            user_runtime_file=None,
+            mapped_identity_file=None,
+        )
+
+    stdout = capsys.readouterr().out
+    rendered = yaml.safe_load(stdout)
+    assert rendered["pod_user"] == f"poduser-{os.getuid()}"
+    assert rendered["home"] == config.kubernetes.home_path
+    assert rendered["temporary"] == config.kubernetes.tmp_path
+    assert rendered["host_only"] == "not-exposed"
+    assert "host-secret" not in stdout
+    posix_renderer.assert_not_called()
 
 
 @pytest.mark.parametrize("template_filename", [None, "template.yaml.j2"])

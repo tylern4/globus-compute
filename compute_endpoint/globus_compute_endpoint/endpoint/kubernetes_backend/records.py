@@ -74,6 +74,8 @@ class PodEvent:
     key: ResourceKey
     state: PodState
     exit_code: int | None = None
+    # Static or allowlisted text only; never a raw Kubernetes status message.
+    startup_failure: str | None = None
 
     @property
     def is_terminal(self) -> bool:

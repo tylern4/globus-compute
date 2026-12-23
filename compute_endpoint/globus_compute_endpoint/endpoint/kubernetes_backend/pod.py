@@ -49,7 +49,6 @@ def build_pod_manifest(
         {"name": "HOME", "value": settings.home_path},
         {"name": "USER", "value": f"poduser-{key.uid}"},
         {"name": "TMPDIR", "value": settings.tmp_path},
-        {"name": "PATH", "value": "/usr/local/bin:/usr/bin:/bin"},
         {"name": "PYTHONUNBUFFERED", "value": "1"},
     ]
 

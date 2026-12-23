@@ -1,5 +1,6 @@
 import json
 import os
+import sys
 from unittest import mock
 
 from globus_compute_endpoint.endpoint.kubernetes_backend import pod_bootstrap
@@ -28,23 +29,26 @@ def test_bootstrap_replaces_process_with_endpoint_stdin_and_env(tmp_path):
                 {"GLOBUS_COMPUTE_ENDPOINT_NAME": "old-name", "HOME": str(home_path)},
             ),
             mock.patch.object(pod_bootstrap, "BOOTSTRAP_PATH", str(bootstrap_path)),
-            mock.patch.object(pod_bootstrap.os, "execvpe") as mock_exec,
+            mock.patch.object(pod_bootstrap.os, "execv") as mock_exec,
         ):
             result = pod_bootstrap.main(["--endpoint-name", "test-endpoint"])
 
             assert result is None
             assert endpoint_dir.is_dir()
             assert endpoint_dir.stat().st_mode & 0o777 == 0o700
-            mock_exec.assert_called_once()
-            args, kwargs = mock_exec.call_args
-            assert args == ("globus-compute-endpoint",)
-            assert kwargs["args"] == [
-                "globus-compute-endpoint",
-                "_start-user-endpoint",
-                "test-endpoint",
-            ]
-            assert kwargs["env"]["GLOBUS_COMPUTE_ENDPOINT_NAME"] == "test-endpoint"
-            assert kwargs["env"] is os.environ
+            mock_exec.assert_called_once_with(
+                sys.executable,
+                [
+                    sys.executable,
+                    "-m",
+                    "globus_compute_endpoint.cli",
+                    "_start-user-endpoint",
+                    "--log-to-console",
+                    "--no-color",
+                    "test-endpoint",
+                ],
+            )
+            assert os.environ["GLOBUS_COMPUTE_ENDPOINT_NAME"] == "test-endpoint"
 
         with os.fdopen(os.dup(0), "r", encoding="utf-8") as stdin:
             assert json.load(stdin) == data

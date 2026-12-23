@@ -4,10 +4,16 @@ kind: Kustomization
 resources:
   - ../../base
 
-# Replace both placeholder values before use. Create the namespace in Rancher,
-# not through this overlay.
+# Replace the namespace, endpoint name, endpoint UUID, images, and other
+# placeholders before use. Create the namespace in Rancher, not through this
+# overlay. Choose ENDPOINT_ID on initial registration and reuse it on every
+# later manifest so Pod replacements keep the same manager Endpoint identity.
 namespace: replace-namespace
 
+# Update this image and kubernetes.image in the ConfigMap below together. The
+# first supplies the manager and init containers; the second supplies user Pods.
+# Before production, replace newTag with digest: sha256:REPLACE_DIGEST here and
+# use image: registry...@sha256:REPLACE_DIGEST for the user Pods as well.
 images:
   - name: globus/compute-endpoint
     newName: registry.nersc.gov/replace-project/globus-compute-endpoint
@@ -42,7 +48,24 @@ patches:
       kind: Deployment
       name: globus-compute-endpoint
     patch: |-
-      - op: add
-        path: /spec/template/spec/imagePullSecrets
-        value:
-          - name: registry-nersc
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: globus-compute-endpoint
+      spec:
+        template:
+          spec:
+            imagePullSecrets:
+              - name: registry-nersc
+            containers:
+              - name: manager
+                env:
+                  - name: ENDPOINT_NAME
+                    value: replace-endpoint-name
+                  - name: ENDPOINT_ID
+                    value: replace-endpoint-uuid
+            initContainers:
+              - name: initialize-config
+                env:
+                  - name: ENDPOINT_NAME
+                    value: replace-endpoint-name

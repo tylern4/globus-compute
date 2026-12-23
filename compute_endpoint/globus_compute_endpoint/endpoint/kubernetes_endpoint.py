@@ -13,6 +13,7 @@ import time
 import typing as t
 import uuid
 from concurrent.futures import Future
+from dataclasses import replace
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -222,9 +223,10 @@ class KubernetesEndpoint:
             raise MessageSystemExit(os.EX_SOFTWARE, msg) from e
 
         if config.amqp_port:
-            cq_info["connection_url"] = update_url_port(
-                cq_info["connection_url"], config.amqp_port
-            )
+            for queue_info in (cq_info, hbq_info):
+                queue_info["connection_url"] = update_url_port(
+                    queue_info["connection_url"], config.amqp_port
+                )
 
         self._heartbeat_broker = _url_authority(hbq_info["connection_url"])
 
@@ -282,8 +284,8 @@ class KubernetesEndpoint:
             f.set_exception(_w)
             return f
 
-        def _heart_publish_done(pub_fut):
-            e = f.exception()
+        def _heart_publish_done(pub_fut: Future[None]) -> None:
+            e = pub_fut.exception()
             if e:
                 log.error(
                     "Failed to send heartbeat to web-services -- (%s) %s",
@@ -491,7 +493,17 @@ class KubernetesEndpoint:
         if not isinstance(hbq_info, dict):
             log.warning("Skipping failure notice: malformed AMQP queue info")
             return
-        broker = _url_authority(hbq_info.get("connection_url"))
+        connection_url = hbq_info.get("connection_url")
+        if not isinstance(connection_url, str):
+            log.warning("Skipping failure notice: malformed AMQP connection URL")
+            return
+        if self._config.amqp_port:
+            try:
+                connection_url = update_url_port(connection_url, self._config.amqp_port)
+            except (AttributeError, TypeError, ValueError):
+                log.warning("Skipping failure notice: malformed AMQP connection URL")
+                return
+        broker = _url_authority(connection_url)
         if broker is None or broker != self._heartbeat_broker:
             log.warning("Skipping failure notice: untrusted AMQP broker")
             return
@@ -507,6 +519,14 @@ class KubernetesEndpoint:
         if not isinstance(endpoint_id, (str, uuid.UUID)) or not endpoint_id:
             log.warning("Skipping failure notice: missing endpoint id")
             return
+        if connection_url != hbq_info.get("connection_url"):
+            amqp_creds = {
+                **amqp_creds,
+                "heartbeat_queue_info": {
+                    **hbq_info,
+                    "connection_url": connection_url,
+                },
+            }
         try:
             send_endpoint_startup_failure_to_amqp(amqp_creds, msg=msg)
         except Exception as e:
@@ -587,11 +607,22 @@ class KubernetesEndpoint:
             return
 
         if key in self._managed:
-            request = self._build_start_request(
-                intent, enckey=self._managed[key].enckey
-            )
-            self._controller.update(request)
             self._cached_intents[key] = intent
+            request = replace(self._managed[key], amqp_creds=intent.amqp_creds)
+            try:
+                self._controller.update(request)
+            except Exception as e:
+                # A healthy running UEP is not starting up; leave it running and
+                # retain the cached intent without publishing a startup failure.
+                # Avoid the original Kubernetes cause chain in logs and notices.
+                log.error(
+                    "Unable to refresh credentials for Kubernetes user endpoint %s"
+                    " (%s)",
+                    ep_name,
+                    type(e).__name__,
+                )
+                return
+            self._managed[key] = request
             return
 
         request = self._build_start_request(intent)
@@ -651,8 +682,19 @@ class KubernetesEndpoint:
     def _handle_pod_event(self, event: PodEvent) -> None:
         if event.key not in self._managed or not event.is_terminal:
             return
-        self._managed.pop(event.key)
+        request = self._managed.pop(event.key)
         self._controller.stop(event.key)
+
+        if event.startup_failure is not None:
+            self._cached_intents.pop(event.key, None)
+            self._send_failure_notice(
+                {"amqp_creds": request.amqp_creds}, msg=event.startup_failure
+            )
+            log.info(
+                "User endpoint %s failed before startup completed",
+                event.key.ep_name,
+            )
+            return
 
         if event.is_clean_exit and not self._time_to_stop:
             if event.key in self._cached_intents:

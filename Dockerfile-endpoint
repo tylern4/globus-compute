@@ -15,13 +15,12 @@ RUN apt-get update && apt-get upgrade -y
 RUN if [ -n "$pip_conf" ]; then echo "$pip_conf" > "/etc/pip.conf"; fi
 
 RUN python -m pip install -U pip
-RUN python -m pip install kubernetes
 
 RUN mkdir /opt/compute
 COPY compute_sdk /opt/compute/compute_sdk/
 COPY compute_endpoint /opt/compute/compute_endpoint/
 WORKDIR /opt/compute/
-RUN python -m pip install compute_endpoint/ compute_sdk/
+RUN python -m pip install compute_sdk/ 'compute_endpoint/[kubernetes]'
 RUN rm -rf /opt/compute/
 
 # Undo local-dev ministrations
@@ -32,6 +31,4 @@ RUN useradd -m compute
 RUN mkdir -p /home/compute/.kube
 USER compute
 WORKDIR /home/compute
-COPY helm/boot.sh .
-COPY helm/bashrc ./.bashrc
 ENV HOME /home/compute

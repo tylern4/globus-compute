@@ -122,9 +122,21 @@ def load_config_yaml(config_str: str) -> UserEndpointConfig | CoreEndpointConfig
     except Exception as err:
         raise ClickException(f"Invalid config syntax: {str(err)}") from err
 
+    has_engine = "engine" in config_dict
+    has_endpoint_manager = "endpoint_manager" in config_dict
     engine_dict = config_dict.pop("engine", None)
     ConfigClass = CoreEndpointConfig if engine_dict is None else UserEndpointConfig
     endpoint_manager = config_dict.pop("endpoint_manager", "posix")
+    if endpoint_manager not in ("posix", "kubernetes"):
+        raise ClickException(
+            f"Unknown endpoint_manager: {endpoint_manager!r};"
+            " expected 'posix' or 'kubernetes'"
+        )
+    if has_engine and has_endpoint_manager:
+        raise ClickException(
+            "endpoint_manager is only valid in core endpoint configuration;"
+            " remove it when an engine block is present"
+        )
     if engine_dict is None and endpoint_manager == "kubernetes":
         try:
             from globus_compute_endpoint.endpoint.kubernetes_backend.config import (

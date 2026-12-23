@@ -68,6 +68,9 @@ from globus_compute_sdk.sdk.compute_dir import (
 from globus_compute_sdk.sdk.utils.gare import gare_handler
 from globus_sdk import MISSING, AuthClient, GlobusAPIError, MissingType, NetworkError
 
+if t.TYPE_CHECKING:
+    from globus_compute_endpoint.endpoint.kubernetes_endpoint import KubernetesEndpoint
+
 if not _has_multi_user and "--debug" in sys.argv and sys.stderr.isatty():
     # We haven't set up logging yet so manually print for now
     _e = pyprctl_import_error
@@ -467,12 +470,6 @@ def configure_endpoint(
     Drops a config.yaml template into the Globus Compute configs directory.
     The template usually goes to ~/.globus_compute/<ENDPOINT_NAME>/config.yaml
     """
-    if not _has_multi_user:
-        raise ClickException(
-            "Unable to configure new endpoints; Compute endpoints are not"
-            " supported on this system"
-        )
-
     if manager_config:
         if core_config:
             warnings.warn(
@@ -483,6 +480,19 @@ def configure_endpoint(
             )
         else:
             core_config = manager_config
+
+    is_kubernetes = False
+    if core_config is not None:
+        supplied_config = load_config_yaml(core_config.read_text())
+        is_kubernetes = (
+            getattr(supplied_config, "endpoint_manager", "posix") == "kubernetes"
+        )
+
+    if not _has_multi_user and not is_kubernetes:
+        raise ClickException(
+            "Unable to configure new endpoints; Compute endpoints are not"
+            " supported on this system"
+        )
 
     try:
         Endpoint.validate_endpoint_name(name)
@@ -869,9 +879,6 @@ def _start_core_endpoint(
     ep_dir: pathlib.Path,
     endpoint_uuid: str | None,
 ):
-    if not _has_multi_user:
-        raise ClickException("multi-user endpoints are not supported on this system")
-
     os.umask(0o077)
     state = CommandState.ensure()
     if ep_dir.is_dir():
@@ -914,7 +921,7 @@ def _start_core_endpoint(
         pid_stale_after_s = ep_config.heartbeat_period * 3
         _pidfile_check(pid_path, pid_stale_after_s)
 
-        endpoint_class = CoreEndpoint
+        kubernetes_endpoint_class: type[KubernetesEndpoint] | None = None
         if getattr(ep_config, "endpoint_manager", "posix") == "kubernetes":
             try:
                 from globus_compute_endpoint.endpoint.kubernetes_endpoint import (
@@ -926,9 +933,13 @@ def _start_core_endpoint(
                     "dependencies with `pip install "
                     "'globus-compute-endpoint[kubernetes]'`."
                 ) from err
-            endpoint_class = KubernetesEndpoint
+            kubernetes_endpoint_class = KubernetesEndpoint
             multi_user = True
         else:
+            if not _has_multi_user:
+                raise ClickException(
+                    "multi-user endpoints are not supported on this system"
+                )
             multi_user = is_privileged()
 
         if not isinstance(ep_config, CoreEndpointConfig):
@@ -973,7 +984,19 @@ def _start_core_endpoint(
         pid_path = Endpoint.pid_path(ep_dir)
         stk.enter_context(_pidfile(pid_path, ep_config.heartbeat_period * 3))
 
-        cep = endpoint_class(ep_dir, endpoint_uuid, ep_config, reg_info)
+        cep: CoreEndpoint | KubernetesEndpoint
+        if kubernetes_endpoint_class is not None:
+            from globus_compute_endpoint.endpoint.kubernetes_backend.config import (
+                KubernetesEndpointConfig,
+            )
+
+            if not isinstance(ep_config, KubernetesEndpointConfig):
+                raise ClickException(
+                    "Kubernetes endpoint selection requires Kubernetes configuration"
+                )
+            cep = kubernetes_endpoint_class(ep_dir, endpoint_uuid, ep_config, reg_info)
+        else:
+            cep = CoreEndpoint(ep_dir, endpoint_uuid, ep_config, reg_info)
         cep.start()
 
 
@@ -1011,7 +1034,7 @@ def _start_user_endpoint(
         fn_allow_list: list[str] | None | int
         fn_allow_list = stdin_data.get("allowed_functions", _no_fn_list_canary)
 
-        cred_fd: int = stdin_data.get("mem_fd")
+        cred_fd: int | None = stdin_data.get("mem_fd")
         cred_path: str | None = stdin_data.get("cred_path")
         enckey: str = stdin_data.get("enckey")
         reg_info: dict | None = stdin_data.get("amqp_creds")
@@ -1028,7 +1051,19 @@ def _start_user_endpoint(
         ) from e
 
     with contextlib.ExitStack() as stk:
-        stk.enter_context(_SendMessageOnErrorExit(reg_info))
+        error_exit_ctx = _SendMessageOnErrorExit(reg_info)
+        stk.enter_context(error_exit_ctx)
+        cred_fn = make_credential_provider(
+            cred_fd, enckey, reg_info, cred_path=cred_path
+        )
+        if reg_info is None and (cred_fd is not None or cred_path is not None):
+            try:
+                error_exit_ctx.reg_info = cred_fn().get("amqp_creds")
+            except Exception:
+                log.debug(
+                    "Unable to load credentials for startup error reporting",
+                    exc_info=True,
+                )
         try:
             ep_config = load_config_yaml(config_str)
             del config_str
@@ -1069,9 +1104,6 @@ def _start_user_endpoint(
         pid_path = Endpoint.pid_path(ep_dir)
         stk.enter_context(_pidfile(pid_path, ep_config.heartbeat_period * 3))
 
-        cred_fn = make_credential_provider(
-            cred_fd, enckey, reg_info, cred_path=cred_path
-        )
         get_cli_endpoint(ep_config).start_endpoint(
             endpoint_dir=ep_dir,
             endpoint_uuid=endpoint_uuid,
@@ -1445,7 +1477,7 @@ def _do_render_user_config(
     parent_config = CoreEndpointConfig()
     user_config_template: str
     user_config_template_path: pathlib.Path
-    user_config_schema = {}
+    user_config_schema: dict = {}
 
     if parent_ep_dir is not None:
         parent_config = get_config(parent_ep_dir)  # type: ignore[assignment]
@@ -1504,6 +1536,54 @@ def _do_render_user_config(
         user_runtime = asdict(create_user_runtime())
         # sanitization logic in render command expects only jsonable values
         user_runtime = json.loads(json.dumps(user_runtime))
+
+    if getattr(parent_config, "endpoint_manager", "posix") == "kubernetes":
+        from globus_compute_endpoint.endpoint.kubernetes_backend.config import (
+            KubernetesEndpointConfig,
+        )
+        from globus_compute_endpoint.endpoint.kubernetes_backend.identity_mapper import (
+            KubernetesMappedIdentity,
+            PodUser,
+        )
+        from globus_compute_endpoint.endpoint.kubernetes_backend.template import (
+            render_kubernetes_user_config,
+        )
+
+        if not isinstance(parent_config, KubernetesEndpointConfig):
+            raise ClickException(
+                "Kubernetes endpoint selection requires Kubernetes configuration"
+            )
+        if mapped_identity_file is not None:
+            identity_data = _read_json_dict(mapped_identity_file, "mapped identity")
+            kubernetes_mapped_identity = KubernetesMappedIdentity(
+                globus_identity=identity_data["globus_identity"],
+                poduser=PodUser(**identity_data["poduser"]),
+            )
+        else:
+            kubernetes_mapped_identity = KubernetesMappedIdentity(
+                globus_identity=str(uuid.UUID(int=0)),
+                poduser=PodUser(uid=os.getuid(), gid=os.getgid()),
+            )
+        try:
+            rendered_config = render_kubernetes_user_config(
+                parent_config=parent_config,
+                user_config_template=user_config_template,
+                user_config_template_path=user_config_template_path,
+                mapped_identity=kubernetes_mapped_identity,
+                ep_name=parent_ep_dir.name if parent_ep_dir is not None else "",
+                home_path=parent_config.kubernetes.home_path,
+                tmp_path=parent_config.kubernetes.tmp_path,
+                user_config_schema=user_config_schema,
+                user_opts=user_opts,
+                user_runtime=user_runtime,
+            )
+        except Exception as e:
+            raise ClickExceptionWithContext(
+                "Failed to render user configuration template."
+            ) from e
+        log.info("Rendered user config:")
+        print(rendered_config)
+        return
 
     if mapped_identity_file is not None:
         mapped_identity = MappedPosixIdentity(

@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import sys
 
 from .bootstrap import BOOTSTRAP_PATH
 
@@ -20,10 +21,17 @@ def main(argv: list[str] | None = None) -> None:
     with open(BOOTSTRAP_PATH, encoding="utf-8") as bootstrap_file:
         os.dup2(bootstrap_file.fileno(), 0)
     os.environ["GLOBUS_COMPUTE_ENDPOINT_NAME"] = args.endpoint_name
-    os.execvpe(
-        "globus-compute-endpoint",
-        args=["globus-compute-endpoint", "_start-user-endpoint", args.endpoint_name],
-        env=os.environ,
+    os.execv(
+        sys.executable,
+        [
+            sys.executable,
+            "-m",
+            "globus_compute_endpoint.cli",
+            "_start-user-endpoint",
+            "--log-to-console",
+            "--no-color",
+            args.endpoint_name,
+        ],
     )
 
 

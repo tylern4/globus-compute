@@ -43,7 +43,11 @@ class FakeCoreV1Api:
         self.secrets: dict[tuple[str, str], dict] = {}
         self.calls: list[tuple] = []
         self.fail_next: dict[str, list[Exception]] = defaultdict(list)
+        self.request_timeouts: list[tuple[str, object]] = []
         self.resource_version = 0
+
+    def _record_timeout(self, op: str, timeout: object) -> None:
+        self.request_timeouts.append((op, timeout))
 
     def _maybe_fail(self, op: str) -> None:
         if self.fail_next[op]:
@@ -83,31 +87,36 @@ class FakeCoreV1Api:
         model = k8s_client.V1Pod if store is self.pods else k8s_client.V1Secret
         return model.from_dict(copy.deepcopy(value))
 
-    def create_namespaced_secret(self, namespace, body):
+    def create_namespaced_secret(self, namespace, body, _request_timeout=None):
         self.calls.append(("create_secret", namespace, copy.deepcopy(body)))
+        self._record_timeout("create_secret", _request_timeout)
         self._maybe_fail("create_secret")
         return self._store(self.secrets, namespace, body, create=True)
 
-    def read_namespaced_secret(self, name, namespace):
+    def read_namespaced_secret(self, name, namespace, _request_timeout=None):
         self.calls.append(("read_secret", namespace, name))
+        self._record_timeout("read_secret", _request_timeout)
         self._maybe_fail("read_secret")
         return self._read(self.secrets, namespace, name)
 
-    def replace_namespaced_secret(self, name, namespace, body):
+    def replace_namespaced_secret(self, name, namespace, body, _request_timeout=None):
         self.calls.append(("replace_secret", namespace, name, copy.deepcopy(body)))
+        self._record_timeout("replace_secret", _request_timeout)
         self._maybe_fail("replace_secret")
         return self._store(self.secrets, namespace, body, create=False)
 
-    def delete_namespaced_secret(self, name, namespace):
+    def delete_namespaced_secret(self, name, namespace, _request_timeout=None):
         self.calls.append(("delete_secret", namespace, name))
+        self._record_timeout("delete_secret", _request_timeout)
         self._maybe_fail("delete_secret")
         key = (namespace, name)
         if key not in self.secrets:
             raise FakeApiException(404, "NotFound")
         return self.secrets.pop(key)
 
-    def create_namespaced_pod(self, namespace, body):
+    def create_namespaced_pod(self, namespace, body, _request_timeout=None):
         self.calls.append(("create_pod", namespace, copy.deepcopy(body)))
+        self._record_timeout("create_pod", _request_timeout)
         self._maybe_fail("create_pod")
         pod = self._store(self.pods, namespace, body, create=True)
         if "status" not in pod:
@@ -115,10 +124,28 @@ class FakeCoreV1Api:
             self.pods[(namespace, body["metadata"]["name"])] = copy.deepcopy(pod)
         return pod
 
-    def read_namespaced_pod(self, name, namespace):
+    def read_namespaced_pod(self, name, namespace, _request_timeout=None):
         self.calls.append(("read_pod", namespace, name))
+        self._record_timeout("read_pod", _request_timeout)
         self._maybe_fail("read_pod")
         return self._read(self.pods, namespace, name)
+
+    def list_namespaced_pod(
+        self, namespace, label_selector=None, _request_timeout=None
+    ):
+        self.calls.append(("list_pods", namespace, label_selector))
+        self._record_timeout("list_pods", _request_timeout)
+        self._maybe_fail("list_pods")
+        selector = dict(item.split("=", 1) for item in label_selector.split(","))
+        items = []
+        for pod_namespace, name in self.pods:
+            if pod_namespace != namespace:
+                continue
+            pod = self._read(self.pods, namespace, name)
+            labels = pod.metadata.labels or {}
+            if all(labels.get(key) == value for key, value in selector.items()):
+                items.append(pod)
+        return k8s_client.V1PodList(items=items)
 
     def delete_namespaced_pod(
         self,
@@ -126,6 +153,7 @@ class FakeCoreV1Api:
         namespace,
         grace_period_seconds=None,
         propagation_policy=None,
+        _request_timeout=None,
     ):
         self.calls.append(
             (
@@ -136,6 +164,7 @@ class FakeCoreV1Api:
                 propagation_policy,
             )
         )
+        self._record_timeout("delete_pod", _request_timeout)
         self._maybe_fail("delete_pod")
         key = (namespace, name)
         if key not in self.pods:
@@ -236,6 +265,23 @@ def pod_phase(fake_api, namespace, pod_name, phase, *, exit_code=None):
         ]
 
 
+def pod_waiting(fake_api, namespace, pod_name, reason, message):
+    pod = fake_api.pods[(namespace, pod_name)]
+    pod["status"] = {
+        "phase": "Pending",
+        "containerStatuses": [
+            {
+                "name": "user-endpoint",
+                "state": {"waiting": {"reason": reason, "message": message}},
+                "image": pod["spec"]["containers"][0]["image"],
+                "imageID": "",
+                "ready": False,
+                "restartCount": 0,
+            }
+        ],
+    }
+
+
 def decrypt_secret(secret: dict) -> dict:
     bootstrap = json.loads(secret["stringData"]["bootstrap.json"])
     token = secret["stringData"]["credentials.enc"]
@@ -296,6 +342,74 @@ def test_start_refuses_orphan_without_touching_secret(
     assert len(fake_api.names_for_op("replace_secret")) == 0
 
 
+@pytest.mark.parametrize("phase", ("Pending", "Running"))
+def test_start_refuses_managed_live_pod_without_cleanup(
+    controller, fake_api, settings, mapped_identity, phase
+):
+    request = make_request(mapped_identity, make_key(mapped_identity))
+    KubernetesPodController(settings, core_api=fake_api).start(request)
+    pod_name = request.key.pod_name(settings.name_prefix)
+    pod_phase(fake_api, settings.namespace, pod_name, phase)
+    secret_before = copy.deepcopy(
+        fake_api.secrets[
+            (settings.namespace, request.key.secret_name(settings.name_prefix))
+        ]
+    )
+
+    with pytest.raises(KubernetesResourceConflict, match="adoption"):
+        controller.start(request)
+
+    assert len(fake_api.names_for_op("delete_pod")) == 0
+    assert len(fake_api.names_for_op("create_pod")) == 1
+    assert (
+        fake_api.secrets[
+            (settings.namespace, request.key.secret_name(settings.name_prefix))
+        ]
+        == secret_before
+    )
+
+
+@pytest.mark.parametrize("phase", ("Succeeded", "Failed"))
+def test_start_replaces_managed_terminal_pod(
+    controller, fake_api, settings, mapped_identity, phase
+):
+    request = make_request(mapped_identity, make_key(mapped_identity))
+    KubernetesPodController(settings, core_api=fake_api).start(request)
+    pod_phase(
+        fake_api,
+        settings.namespace,
+        request.key.pod_name(settings.name_prefix),
+        phase,
+    )
+
+    controller.start(request)
+
+    assert len(fake_api.names_for_op("delete_pod")) == 1
+    assert len(fake_api.names_for_op("replace_secret")) == 1
+    assert len(fake_api.names_for_op("create_pod")) == 2
+    assert request.key in controller._created_at
+
+
+def test_start_does_not_delete_unmanaged_terminal_pod(
+    controller, fake_api, settings, mapped_identity
+):
+    request = make_request(mapped_identity, make_key(mapped_identity))
+    KubernetesPodController(settings, core_api=fake_api).start(request)
+    pod_name = request.key.pod_name(settings.name_prefix)
+    pod = fake_api.pods[(settings.namespace, pod_name)]
+    pod["metadata"]["labels"]["app.kubernetes.io/managed-by"] = "another-controller"
+    pod_phase(fake_api, settings.namespace, pod_name, "Succeeded")
+    secret_key = (settings.namespace, request.key.secret_name(settings.name_prefix))
+    secret_before = copy.deepcopy(fake_api.secrets[secret_key])
+
+    with pytest.raises(KubernetesResourceConflict, match="adoption"):
+        controller.start(request)
+
+    assert len(fake_api.names_for_op("delete_pod")) == 0
+    assert len(fake_api.names_for_op("create_pod")) == 1
+    assert fake_api.secrets[secret_key] == secret_before
+
+
 def test_update_replaces_secret_without_recreating_pod(
     controller, fake_api, settings, mapped_identity
 ):
@@ -349,6 +463,7 @@ def test_poll_phases_and_terminal_details(
     event = controller.poll()[0]
     assert (event.state, event.exit_code) == (PodState.FAILED, 3)
     assert event.is_terminal and not event.is_clean_exit
+    assert key not in controller._observed_running
     assert controller.poll() == []
 
 
@@ -379,23 +494,135 @@ def test_poll_missing_and_api_error(
 ):
     key = make_key(mapped_identity)
     controller.start(make_request(mapped_identity, key))
-    fake_api.fail_next["read_pod"].append(FakeApiException(500, "boom"))
+    fake_api.fail_next["list_pods"].append(FakeApiException(500, "boom"))
     assert controller.poll() == []
     assert key in controller._created_at
-    assert "Unable to poll Kubernetes Pod" in caplog.text
+    assert "Unable to poll Kubernetes user endpoint Pods" in caplog.text
 
     fake_api.pods.pop((settings.namespace, key.pod_name(settings.name_prefix)))
     event = controller.poll()[0]
     assert event.state == PodState.MISSING and event.is_terminal
+    assert event.startup_failure == (
+        "User endpoint Pod disappeared before startup completed"
+    )
+    assert key not in controller._observed_running
     assert controller.poll() == []
 
 
-def test_poll_startup_timeout(controller, fake_api, settings, mapped_identity):
+def test_poll_missing_after_running_has_no_startup_failure_and_cleans_tracking(
+    controller, fake_api, settings, mapped_identity
+):
+    key = make_key(mapped_identity)
+    pod_name = key.pod_name(settings.name_prefix)
+    controller.start(make_request(mapped_identity, key))
+    pod_phase(fake_api, settings.namespace, pod_name, "Running")
+    assert controller.poll() == []
+    assert key in controller._observed_running
+
+    fake_api.pods.pop((settings.namespace, pod_name))
+    event = controller.poll()[0]
+
+    assert event.state == PodState.MISSING and event.is_terminal
+    assert event.startup_failure is None
+    assert key not in controller._observed_running
+    assert controller.poll() == []
+
+
+def test_poll_allows_redacted_startup_timeout(
+    controller, fake_api, settings, mapped_identity
+):
     key = make_key(mapped_identity)
     controller._clock = lambda: 0.0
     controller.start(make_request(mapped_identity, key))
     controller._clock = lambda: 11.0
-    assert controller.poll()[0].state == PodState.FAILED
+    event = controller.poll()[0]
+    assert event.state == PodState.FAILED
+    assert event.startup_failure is not None
+    assert "timeout" in event.startup_failure
+
+
+@pytest.mark.parametrize(
+    "reason",
+    (
+        "CreateContainerConfigError",
+        "CreateContainerError",
+        "ErrImagePull",
+        "ImagePullBackOff",
+        "InvalidImageName",
+    ),
+)
+def test_poll_reports_fatal_waiting_reason_without_kubernetes_message(
+    controller, fake_api, settings, mapped_identity, reason
+):
+    key = make_key(mapped_identity)
+    controller.start(make_request(mapped_identity, key))
+    sensitive_message = "/private/bootstrap.json contained super-secret-data"
+    pod_waiting(
+        fake_api,
+        settings.namespace,
+        key.pod_name(settings.name_prefix),
+        reason,
+        sensitive_message,
+    )
+
+    event = controller.poll()[0]
+
+    assert event.state == PodState.FAILED
+    assert event.startup_failure is not None
+    assert reason in event.startup_failure
+    assert sensitive_message not in event.startup_failure
+
+
+def test_poll_uses_one_label_selected_list_without_adopting_other_pods(
+    controller, fake_api, settings, mapped_identity
+):
+    tracked_key = make_key(mapped_identity)
+    controller.start(make_request(mapped_identity, tracked_key))
+    untracked_key = make_key(mapped_identity, uep_uuid=str(uuid.UUID(int=99)))
+    KubernetesPodController(settings, core_api=fake_api).start(
+        make_request(mapped_identity, untracked_key)
+    )
+    pod_phase(
+        fake_api,
+        settings.namespace,
+        untracked_key.pod_name(settings.name_prefix),
+        "Failed",
+        exit_code=9,
+    )
+    fake_api.calls.clear()
+
+    events = controller.poll()
+
+    assert events == []
+    assert [call[0] for call in fake_api.calls] == ["list_pods"]
+    assert fake_api.calls[0][2] == (
+        "app.kubernetes.io/managed-by=globus-compute,"
+        "app.kubernetes.io/component=user-endpoint"
+    )
+    assert untracked_key.pod_name(settings.name_prefix) in {
+        name for _, name in fake_api.pods
+    }
+
+
+def test_all_api_requests_have_bounded_timeouts(controller, fake_api, mapped_identity):
+    key = make_key(mapped_identity)
+    request = make_request(mapped_identity, key)
+    controller.start(request)
+    controller.update(request)
+    controller.poll()
+    controller.stop(key)
+
+    assert {op for op, _ in fake_api.request_timeouts} == {
+        "create_pod",
+        "create_secret",
+        "delete_pod",
+        "delete_secret",
+        "list_pods",
+        "read_pod",
+        "read_secret",
+        "replace_secret",
+    }
+    assert all(timeout == (3.0, 5.0) for _, timeout in fake_api.request_timeouts)
 
 
 def test_stop_deletes_resources_and_tolerates_failures(
@@ -408,11 +635,17 @@ def test_stop_deletes_resources_and_tolerates_failures(
     assert fake_api.secrets == {}
 
     controller.start(make_request(mapped_identity, key))
+    pod_phase(
+        fake_api, settings.namespace, key.pod_name(settings.name_prefix), "Running"
+    )
+    assert controller.poll() == []
+    assert key in controller._observed_running
     fake_api.fail_next["delete_pod"].append(FakeApiException(500, "boom"))
     fake_api.fail_next["delete_secret"].append(FakeApiException(500, "boom"))
     controller.stop(key)
     assert key.pod_name(settings.name_prefix) in {name for _, name in fake_api.pods}
     assert controller._created_at == {}
+    assert controller._observed_running == set()
 
 
 def test_api_errors_do_not_expose_response_body(

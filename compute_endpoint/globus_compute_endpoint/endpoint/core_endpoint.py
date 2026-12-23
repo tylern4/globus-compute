@@ -288,6 +288,11 @@ class CoreEndpoint:
 
     @staticmethod
     def get_metadata(ep_dir: pathlib.Path, config: CoreEndpointConfig) -> dict:
+        try:
+            local_user = pwd.getpwuid(os.getuid()).pw_name
+        except KeyError:
+            local_user = f"poduser-{os.getuid()}"
+
         user_config_template = load_user_config_template(
             Endpoint.user_config_template_path(ep_dir, config)
         )
@@ -298,7 +303,7 @@ class CoreEndpoint:
             "endpoint_version": __version__,
             "python_version": platform.python_version(),
             "hostname": socket.getfqdn(),
-            "local_user": pwd.getpwuid(os.getuid()).pw_name,
+            "local_user": local_user,
             "endpoint_config": config.source_content,
             "user_config_template": user_config_template,
             "user_config_schema": user_config_schema,

@@ -31,6 +31,7 @@ from globus_compute_endpoint.exceptions import MessageSystemExit
 from tests.unit.test_kubernetes_controller import (
     FakeCoreV1Api,
     pod_phase,
+    pod_waiting,
 )
 
 IDENTITY_A = str(uuid.UUID(int=101))
@@ -384,9 +385,20 @@ def test_constructor_accepts_missing_expected_endpoint_uuid(endpoint_factory):
     assert ep._endpoint_uuid_str == ep_uuid
 
 
-def test_constructor_applies_amqp_port_override(endpoint_factory):
+def test_constructor_applies_amqp_port_override_to_commands_heartbeats_and_notices(
+    endpoint_factory, notices
+):
     ep = endpoint_factory(config_kwargs={"amqp_port": 5679})
     assert ep._command.kwargs["queue_info"]["connection_url"].endswith(":5679/")
+    heartbeat_info = ep._heartbeat_publisher.kwargs["cred_fn"]()
+    assert heartbeat_info["connection_url"].endswith(":5679/")
+    assert ep._heartbeat_broker == ("amqp", "example.invalid", 5679)
+
+    ep._send_failure_notice(make_start_kwargs(), msg="startup failed")
+
+    assert len(notices) == 1
+    notice_info = notices[0][0]["heartbeat_queue_info"]
+    assert notice_info["connection_url"].endswith(":5679")
 
 
 def test_constructor_fails_when_template_cannot_be_loaded(endpoint_factory, tmp_path):
@@ -686,7 +698,7 @@ def test_controller_start_failure_reported_and_not_managed(endpoint_factory, not
     assert len(notices) == 1
 
 
-def test_duplicate_start_reuses_key_for_existing_credential_provider(
+def test_duplicate_start_refreshes_credentials_without_rerendering(
     endpoint_factory, notices, tmp_path
 ):
     ep = endpoint_factory()
@@ -718,22 +730,27 @@ def test_duplicate_start_reuses_key_for_existing_credential_provider(
     )
     second_creds = make_amqp_creds(uep_uuid, tag="second")
 
-    dispatch(
-        ep,
-        make_command_body(
-            kwargs=make_start_kwargs(
-                uep_uuid=uep_uuid,
-                amqp_creds=second_creds,
-                user_opts={"heartbeat_period": 22},
-            )
-        ),
-    )
+    with mock.patch.object(
+        ke_mod,
+        "render_kubernetes_user_config",
+        side_effect=AssertionError("duplicate start must not render configuration"),
+    ):
+        dispatch(
+            ep,
+            make_command_body(
+                kwargs=make_start_kwargs(
+                    uep_uuid=uep_uuid,
+                    amqp_creds=second_creds,
+                    user_opts={"heartbeat_period": 22},
+                )
+            ),
+        )
 
     secret = fake_api.secrets[secret_key]
     bootstrap = json.loads(secret["stringData"]["bootstrap.json"])
     assert bootstrap["enckey"] == original_key
-    assert bootstrap["config"] != original_config
-    assert "heartbeat_period: 22" in bootstrap["config"]
+    assert bootstrap["config"] == original_config
+    assert "heartbeat_period: 11" in bootstrap["config"]
     assert len(fake_api.names_for_op("create_pod")) == 1
     assert len(fake_api.names_for_op("replace_secret")) == 1
     assert ep._cached_intents[key].amqp_creds == second_creds
@@ -741,8 +758,40 @@ def test_duplicate_start_reuses_key_for_existing_credential_provider(
 
     cred_path.write_text(secret["stringData"]["credentials.enc"])
     assert credential_provider() == {"amqp_creds": second_creds}
+    assert ep._managed[key].amqp_creds == second_creds
     assert ep._managed[key].enckey == original_key
     assert original_key not in repr(ep._managed)
+    assert notices == []
+
+
+def test_duplicate_start_credential_update_error_does_not_disrupt_running_uep(
+    endpoint_factory, notices, caplog
+):
+    ep = endpoint_factory()
+    dispatch(ep, make_command_body())
+    key = next(iter(ep._managed))
+    sensitive_cause = "unique-private-kubernetes-cause"
+
+    def fail_update(_request):
+        try:
+            raise RuntimeError(sensitive_cause)
+        except RuntimeError as cause:
+            raise KubernetesBackendError(
+                "Kubernetes replace Secret failed (RuntimeError)"
+            ) from cause
+
+    ep._controller.update = mock.Mock(side_effect=fail_update)
+    second_kwargs = make_start_kwargs(tag="second")
+    with caplog.at_level("ERROR"):
+        dispatch(ep, make_command_body(kwargs=second_kwargs))
+
+    assert key in ep._managed
+    assert key in ep._cached_intents
+    assert ep._cached_intents[key].amqp_creds == second_kwargs["amqp_creds"]
+    assert "Unable to refresh credentials" in caplog.text
+    assert "KubernetesBackendError" in caplog.text
+    assert sensitive_cause not in caplog.text
+    assert "Traceback" not in caplog.text
     assert notices == []
 
 
@@ -778,6 +827,110 @@ def test_duplicate_endpoint_name_with_different_binding_rejected(
 
 
 # -- polling, cleanup, revival, shutdown ------------------------------
+
+
+def test_pending_timeout_sends_operator_safe_startup_failure_notice(
+    endpoint_factory, notices
+):
+    ep = endpoint_factory()
+    fake_api = FakeCoreV1Api()
+    controller = install_real_controller(ep, fake_api, clock=lambda: 0.0)
+    kwargs = make_start_kwargs()
+    dispatch(ep, make_command_body(kwargs=kwargs))
+    key = next(iter(ep._managed))
+    controller._clock = lambda: 61.0
+
+    ep._poll_backend()
+
+    assert ep._managed == {}
+    assert len(fake_api.names_for_op("delete_pod")) == 1
+    assert len(fake_api.names_for_op("delete_secret")) == 1
+    assert len(notices) == 1
+    assert notices[0][0] == kwargs["amqp_creds"]
+    assert "timeout" in (notices[0][1] or "")
+    assert key not in ep._pending_revivals
+
+
+@pytest.mark.parametrize("reason", ("ImagePullBackOff", "CreateContainerConfigError"))
+def test_fatal_waiting_reason_sends_redacted_startup_failure_notice(
+    endpoint_factory, notices, reason
+):
+    ep = endpoint_factory()
+    fake_api = FakeCoreV1Api()
+    install_real_controller(ep, fake_api)
+    kwargs = make_start_kwargs()
+    dispatch(ep, make_command_body(kwargs=kwargs))
+    key = next(iter(ep._managed))
+    sensitive_message = "/private/bootstrap.json contained super-secret-data"
+    pod_waiting(
+        fake_api,
+        ep._config.kubernetes.namespace,
+        key.pod_name(ep._config.kubernetes.name_prefix),
+        reason,
+        sensitive_message,
+    )
+
+    ep._poll_backend()
+
+    assert ep._managed == {}
+    assert len(fake_api.names_for_op("delete_pod")) == 1
+    assert len(fake_api.names_for_op("delete_secret")) == 1
+    assert len(notices) == 1
+    assert notices[0][0] == kwargs["amqp_creds"]
+    message = notices[0][1] or ""
+    assert reason in message
+    assert sensitive_message not in message
+    assert "super-secret-data" not in message
+
+
+def test_prestart_pod_disappearance_sends_notice_and_clears_cached_intent(
+    endpoint_factory, notices
+):
+    ep = endpoint_factory()
+    fake_api = FakeCoreV1Api()
+    install_real_controller(ep, fake_api)
+    dispatch(ep, make_command_body())
+    key = next(iter(ep._managed))
+    cached_kwargs = make_start_kwargs(tag="cached")
+    dispatch(ep, make_command_body(kwargs=cached_kwargs))
+    assert key in ep._cached_intents
+    fake_api.pods.pop(
+        (
+            ep._config.kubernetes.namespace,
+            key.pod_name(ep._config.kubernetes.name_prefix),
+        )
+    )
+
+    ep._poll_backend()
+
+    assert ep._managed == {}
+    assert ep._cached_intents == {}
+    assert ep._pending_revivals == set()
+    assert len(notices) == 1
+    assert notices[0][0] == cached_kwargs["amqp_creds"]
+    assert notices[0][1] == "User endpoint Pod disappeared before startup completed"
+
+
+def test_pod_disappearance_after_running_does_not_send_startup_notice(
+    endpoint_factory, notices
+):
+    ep = endpoint_factory()
+    fake_api = FakeCoreV1Api()
+    install_real_controller(ep, fake_api)
+    dispatch(ep, make_command_body())
+    key = next(iter(ep._managed))
+    settings = ep._config.kubernetes
+    pod_name = key.pod_name(settings.name_prefix)
+    pod_phase(fake_api, settings.namespace, pod_name, "Running")
+    ep._poll_backend()
+    assert key in ep._managed
+
+    fake_api.pods.pop((settings.namespace, pod_name))
+    ep._poll_backend()
+
+    assert ep._managed == {}
+    assert ep._cached_intents == {}
+    assert notices == []
 
 
 def test_pending_revival_retains_active_endpoint_name(endpoint_factory, notices):
@@ -817,6 +970,7 @@ class DeferredDeleteFakeCoreV1Api(FakeCoreV1Api):
         namespace,
         grace_period_seconds=None,
         propagation_policy=None,
+        _request_timeout=None,
     ):
         if not self.deletions_remaining:
             return super().delete_namespaced_pod(
@@ -824,8 +978,12 @@ class DeferredDeleteFakeCoreV1Api(FakeCoreV1Api):
                 namespace,
                 grace_period_seconds=grace_period_seconds,
                 propagation_policy=propagation_policy,
+                _request_timeout=_request_timeout,
             )
         self.deletion_pending = True
+        self._record_timeout("delete_pod", _request_timeout)
+        pod = self.pods[(namespace, name)]
+        pod["metadata"]["deletionTimestamp"] = "2026-01-01T00:00:00Z"
         self.calls.append(
             (
                 "delete_pod",
@@ -835,16 +993,18 @@ class DeferredDeleteFakeCoreV1Api(FakeCoreV1Api):
                 propagation_policy,
             )
         )
-        return self.pods[(namespace, name)]
+        return pod
 
-    def read_namespaced_pod(self, name, namespace):
+    def read_namespaced_pod(self, name, namespace, _request_timeout=None):
         if self.deletion_pending:
             if self.deletions_remaining:
                 self.deletions_remaining -= 1
             else:
                 self.pods.pop((namespace, name), None)
                 self.deletion_pending = False
-        return super().read_namespaced_pod(name, namespace)
+        return super().read_namespaced_pod(
+            name, namespace, _request_timeout=_request_timeout
+        )
 
 
 def test_revival_waits_for_asynchronous_pod_deletion(endpoint_factory, notices):
@@ -1068,6 +1228,24 @@ def test_send_heartbeat_publishes_status_and_dead_publisher_fails(
         dead_future.result(timeout=1)
 
 
+def test_heartbeat_done_callback_inspects_published_future(endpoint_factory, caplog):
+    ep = endpoint_factory()
+    ep._heartbeat_publisher.start()
+    failed: Future[None] = Future()
+    failed.set_exception(ValueError("heartbeat publish failed"))
+    ep._heartbeat_publisher.publish = mock.Mock(return_value=failed)
+
+    with caplog.at_level("ERROR"):
+        result = ep.send_heartbeat()
+
+    assert result is failed
+    with pytest.raises(ValueError, match="heartbeat publish failed"):
+        result.result(timeout=1)
+    assert "Failed to send heartbeat" in caplog.text
+    assert "ValueError" in caplog.text
+    assert "Exception when trying to run callback" not in caplog.text
+
+
 def test_start_event_loop_cleanup_deletes_resources_and_stops_threads(
     endpoint_factory, notices, reset_signals
 ):
@@ -1141,9 +1319,10 @@ def test_command_processing_does_not_log_amqp_credentials(
 
     with caplog.at_level("DEBUG"):
         dispatch(ep, make_command_body(kwargs=kwargs))
+        bad_ep = endpoint_factory()
         bad_kwargs = make_start_kwargs(uep_uuid=uep_uuid, amqp_creds=creds)
         bad_kwargs["user_opts"] = {"mapped_identity": {"uid": 0}}
-        dispatch(ep, make_command_body(kwargs=bad_kwargs))
+        dispatch(bad_ep, make_command_body(kwargs=bad_kwargs))
 
     assert secret_password not in caplog.text
     assert secret_token not in caplog.text

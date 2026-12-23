@@ -519,10 +519,27 @@ class Endpoint:
             log.critical(f"Failed to initialize the result storage.  ({exc_type}) {e}")
             raise
 
+        updated_cred_fn: t.Callable[[], dict[str, dict]] = cred_fn
+        if endpoint_config.amqp_port is not None:
+            amqp_port = endpoint_config.amqp_port
+
+            def updated_cred_fn() -> dict[str, dict]:
+                creds = cred_fn()
+                reg_info = creds["amqp_creds"]
+                for q_info in (
+                    reg_info["task_queue_info"],
+                    reg_info["result_queue_info"],
+                    reg_info["heartbeat_queue_info"],
+                ):
+                    q_info["connection_url"] = update_url_port(
+                        q_info["connection_url"], amqp_port
+                    )
+                return creds
+
         try:
-            reg_info = cred_fn()["amqp_creds"]
+            reg_info = updated_cred_fn()["amqp_creds"]
             ret_ep_uuid = reg_info["endpoint_id"]
-            tq_info, rq_info, hbq_info = (
+            _ = (
                 reg_info["task_queue_info"],
                 reg_info["result_queue_info"],
                 reg_info["heartbeat_queue_info"],
@@ -539,12 +556,6 @@ class Endpoint:
             exit(os.EX_SOFTWARE)
         else:
             endpoint_uuid = ret_ep_uuid
-
-        if endpoint_config.amqp_port is not None:
-            for q_info in tq_info, rq_info, hbq_info:
-                q_info["connection_url"] = update_url_port(
-                    q_info["connection_url"], endpoint_config.amqp_port
-                )
 
         # sanitize passwords in logs
         log_reg_info = _redact_url_creds(repr(reg_info))
@@ -594,7 +605,7 @@ class Endpoint:
             endpoint_uuid,
             endpoint_dir,
             endpoint_config,
-            cred_fn,
+            updated_cred_fn,
             result_store,
             parent_pid,
             ep_info,

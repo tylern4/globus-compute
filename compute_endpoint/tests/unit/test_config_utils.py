@@ -224,6 +224,24 @@ def test_posix_selection_does_not_import_kubernetes(mocker, endpoint_manager):
     )
 
 
+def test_unknown_endpoint_manager_is_rejected():
+    with pytest.raises(ClickException, match="Unknown endpoint_manager: 'k8s'"):
+        load_config_yaml("endpoint_manager: k8s")
+
+
+@pytest.mark.parametrize("endpoint_manager", ("posix", "kubernetes"))
+def test_user_config_rejects_endpoint_manager(endpoint_manager):
+    config = yaml.safe_dump(
+        {
+            "endpoint_manager": endpoint_manager,
+            "engine": {"type": "ThreadPoolEngine"},
+        }
+    )
+
+    with pytest.raises(ClickException, match="only valid in core endpoint"):
+        load_config_yaml(config)
+
+
 def test_kubernetes_selection_lazily_loads_config(mocker):
     class FakeKubernetesEndpointConfig(CoreEndpointConfig):
         endpoint_manager = "kubernetes"

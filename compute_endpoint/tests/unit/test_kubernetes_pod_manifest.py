@@ -159,6 +159,13 @@ def test_pod_manifest_exact_bootstrap_command(start_request, settings):
     ]
 
 
+def test_pod_manifest_preserves_image_path(start_request, settings):
+    pod = build_pod_manifest(start_request, settings)
+    container = pod["spec"]["containers"][0]
+
+    assert "PATH" not in {env["name"] for env in container["env"]}
+
+
 def test_pod_manifest_hardening(start_request, settings):
     pod = build_pod_manifest(start_request, settings)
     spec = pod["spec"]

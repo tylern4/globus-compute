@@ -20,6 +20,21 @@ from .records import (
 
 log = logging.getLogger(__name__)
 
+_API_REQUEST_TIMEOUT = (3.0, 5.0)
+_MANAGED_POD_LABEL_SELECTOR = (
+    "app.kubernetes.io/managed-by=globus-compute,"
+    "app.kubernetes.io/component=user-endpoint"
+)
+_FATAL_STARTUP_WAITING_REASONS = frozenset(
+    {
+        "CreateContainerConfigError",
+        "CreateContainerError",
+        "ErrImagePull",
+        "ImagePullBackOff",
+        "InvalidImageName",
+    }
+)
+
 
 class KubernetesPodController:
     """Synchronous, single-replica controller for direct Pod/Secret management.
@@ -39,6 +54,7 @@ class KubernetesPodController:
         self.settings = settings
         self._clock = clock
         self._created_at: dict[ResourceKey, float] = {}
+        self._observed_running: set[ResourceKey] = set()
         if core_api is not None:
             self._core_api = core_api
             return
@@ -59,10 +75,18 @@ class KubernetesPodController:
 
     def start(self, request: KubernetesStartRequest) -> None:
         key = request.key
-        if self._read_pod(key) is not None:
-            raise KubernetesResourceConflict(
-                "A Pod with this resource key already exists; refusing adoption"
-            )
+        existing_pod = self._read_pod(key)
+        if existing_pod is not None:
+            if not self._is_managed_terminal_pod(existing_pod):
+                raise KubernetesResourceConflict(
+                    "A Pod with this resource key already exists; refusing adoption"
+                )
+            self._delete_pod(key)
+            if self._read_pod(key) is not None:
+                raise KubernetesResourceConflict(
+                    "An existing managed Pod with this resource key is still"
+                    " being deleted"
+                )
 
         secret_manifest = build_secret_manifest(request, self.settings)
         pod_manifest = build_pod_manifest(request, self.settings)
@@ -73,6 +97,7 @@ class KubernetesPodController:
             self._delete_secret(key)
             raise
 
+        self._observed_running.discard(key)
         self._created_at[key] = self._clock()
         log.info(
             "Created Kubernetes user endpoint Pod %s",
@@ -90,33 +115,72 @@ class KubernetesPodController:
         )
 
     def poll(self) -> list[PodEvent]:
+        if not self._created_at:
+            return []
+
+        try:
+            pods = self._list_pods()
+        except KubernetesBackendError:
+            log.warning("Unable to poll Kubernetes user endpoint Pods")
+            return []
+
+        pods_by_name = {
+            name: pod
+            for pod in pods
+            if (name := (pod.get("metadata") or {}).get("name"))
+        }
         events: list[PodEvent] = []
         for key, created_at in list(self._created_at.items()):
-            try:
-                pod = self._read_pod(key)
-            except KubernetesBackendError:
-                log.warning(
-                    "Unable to poll Kubernetes Pod %s",
-                    key.pod_name(self.settings.name_prefix),
+            pod = pods_by_name.get(key.pod_name(self.settings.name_prefix))
+            if pod is None:
+                startup_failure = (
+                    None
+                    if key in self._observed_running
+                    else "User endpoint Pod disappeared before startup completed"
+                )
+                self._created_at.pop(key, None)
+                self._observed_running.discard(key)
+                events.append(
+                    PodEvent(
+                        key=key,
+                        state=PodState.MISSING,
+                        startup_failure=startup_failure,
+                    )
                 )
                 continue
 
-            if pod is None:
+            state = self._pod_state(pod)
+            startup_failure = None
+            if state == PodState.PENDING:
+                waiting_reason = self._fatal_waiting_reason(pod)
+                if waiting_reason is not None:
+                    startup_failure = (
+                        f"User endpoint container could not start ({waiting_reason})"
+                    )
+                elif self._clock() - created_at > self.settings.pod_start_timeout_s:
+                    startup_failure = (
+                        "User endpoint container did not start within the configured"
+                        " Pod start timeout"
+                    )
+
+            if startup_failure is not None:
                 self._created_at.pop(key, None)
-                events.append(PodEvent(key=key, state=PodState.MISSING))
+                self._observed_running.discard(key)
+                events.append(
+                    PodEvent(
+                        key=key,
+                        state=PodState.FAILED,
+                        startup_failure=startup_failure,
+                    )
+                )
                 continue
 
-            state = self._pod_state(pod)
-            if (
-                state == PodState.PENDING
-                and self._clock() - created_at > self.settings.pod_start_timeout_s
-            ):
-                self._created_at.pop(key, None)
-                events.append(PodEvent(key=key, state=PodState.FAILED))
-                continue
+            if state == PodState.RUNNING:
+                self._observed_running.add(key)
 
             if state in (PodState.SUCCEEDED, PodState.FAILED):
                 self._created_at.pop(key, None)
+                self._observed_running.discard(key)
                 events.append(
                     PodEvent(
                         key=key,
@@ -132,6 +196,7 @@ class KubernetesPodController:
         finally:
             self._delete_secret(key)
             self._created_at.pop(key, None)
+            self._observed_running.discard(key)
 
     def _upsert_secret(self, manifest: dict, key: ResourceKey) -> None:
         try:
@@ -140,6 +205,7 @@ class KubernetesPodController:
                 self._core_api.create_namespaced_secret(
                     namespace=self.settings.namespace,
                     body=manifest,
+                    _request_timeout=_API_REQUEST_TIMEOUT,
                 )
                 return
 
@@ -153,6 +219,7 @@ class KubernetesPodController:
                 name=key.secret_name(self.settings.name_prefix),
                 namespace=self.settings.namespace,
                 body=body,
+                _request_timeout=_API_REQUEST_TIMEOUT,
             )
         except KubernetesBackendError:
             raise
@@ -164,6 +231,7 @@ class KubernetesPodController:
             secret = self._core_api.read_namespaced_secret(
                 name=key.secret_name(self.settings.name_prefix),
                 namespace=self.settings.namespace,
+                _request_timeout=_API_REQUEST_TIMEOUT,
             )
             return secret.to_dict()
         except Exception as e:
@@ -175,7 +243,9 @@ class KubernetesPodController:
         name = key.secret_name(self.settings.name_prefix)
         try:
             self._core_api.delete_namespaced_secret(
-                name=name, namespace=self.settings.namespace
+                name=name,
+                namespace=self.settings.namespace,
+                _request_timeout=_API_REQUEST_TIMEOUT,
             )
         except Exception as e:
             if getattr(e, "status", None) != 404:
@@ -186,6 +256,7 @@ class KubernetesPodController:
             self._core_api.create_namespaced_pod(
                 namespace=self.settings.namespace,
                 body=manifest,
+                _request_timeout=_API_REQUEST_TIMEOUT,
             )
         except Exception as e:
             if getattr(e, "status", None) == 409:
@@ -199,12 +270,24 @@ class KubernetesPodController:
             pod = self._core_api.read_namespaced_pod(
                 name=key.pod_name(self.settings.name_prefix),
                 namespace=self.settings.namespace,
+                _request_timeout=_API_REQUEST_TIMEOUT,
             )
             return pod.to_dict()
         except Exception as e:
             if getattr(e, "status", None) == 404:
                 return None
             raise self._api_error("read Pod", e) from e
+
+    def _list_pods(self) -> list[dict]:
+        try:
+            response = self._core_api.list_namespaced_pod(
+                namespace=self.settings.namespace,
+                label_selector=_MANAGED_POD_LABEL_SELECTOR,
+                _request_timeout=_API_REQUEST_TIMEOUT,
+            )
+            return response.to_dict().get("items") or []
+        except Exception as e:
+            raise self._api_error("list Pods", e) from e
 
     def _delete_pod(self, key: ResourceKey) -> None:
         name = key.pod_name(self.settings.name_prefix)
@@ -214,10 +297,29 @@ class KubernetesPodController:
                 namespace=self.settings.namespace,
                 grace_period_seconds=self.settings.pod_delete_grace_period_s,
                 propagation_policy="Background",
+                _request_timeout=_API_REQUEST_TIMEOUT,
             )
         except Exception as e:
             if getattr(e, "status", None) != 404:
                 log.warning("Unable to delete Pod %s (%s)", name, type(e).__name__)
+
+    @classmethod
+    def _is_managed_terminal_pod(cls, pod: dict) -> bool:
+        labels = (pod.get("metadata") or {}).get("labels") or {}
+        return (
+            labels.get("app.kubernetes.io/managed-by") == "globus-compute"
+            and labels.get("app.kubernetes.io/component") == "user-endpoint"
+            and cls._pod_state(pod) in (PodState.SUCCEEDED, PodState.FAILED)
+        )
+
+    @staticmethod
+    def _fatal_waiting_reason(pod: dict) -> str | None:
+        statuses = (pod.get("status") or {}).get("container_statuses") or []
+        if not statuses:
+            return None
+        waiting = (statuses[0].get("state") or {}).get("waiting") or {}
+        reason = waiting.get("reason")
+        return reason if reason in _FATAL_STARTUP_WAITING_REASONS else None
 
     @staticmethod
     def _pod_state(pod: dict) -> PodState:

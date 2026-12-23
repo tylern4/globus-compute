@@ -36,11 +36,20 @@ spec:
           # Pin this separately from the user endpoint image in config.yaml.
           image: globus/compute-endpoint:REPLACE_TAG
           imagePullPolicy: IfNotPresent
-          command: ["globus-compute-endpoint"]
-          args: ["start", "$(ENDPOINT_NAME)", "--log-to-console"]
+          command: ["/bin/sh", "-ec"]
+          args:
+            - |
+              rm -f "/home/compute/.globus_compute/${ENDPOINT_NAME}/daemon.pid"
+              exec globus-compute-endpoint start "${ENDPOINT_NAME}" \
+                --endpoint-uuid "${ENDPOINT_ID}" --log-to-console
           env:
+            - name: HOME
+              value: /home/compute
             - name: ENDPOINT_NAME
               value: replace-endpoint-name
+            - name: ENDPOINT_ID
+              # Generate this once and keep it unchanged across Pod replacements.
+              value: replace-endpoint-uuid
             - name: GLOBUS_COMPUTE_CLIENT_ID
               valueFrom:
                 secretKeyRef:
@@ -82,6 +91,8 @@ spec:
               mkdir -p "$endpoint_dir"
               cp /etc/globus-compute/config/* "$endpoint_dir/"
           env:
+            - name: HOME
+              value: /home/compute
             - name: ENDPOINT_NAME
               value: replace-endpoint-name
           securityContext:

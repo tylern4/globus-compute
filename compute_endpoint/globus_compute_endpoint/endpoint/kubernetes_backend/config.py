@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import posixpath
 import typing as t
 
 from globus_compute_endpoint.endpoint.config import CoreEndpointConfig
-from pydantic import BaseModel, ConfigDict, Field, validate_call
+from pydantic import BaseModel, ConfigDict, Field, model_validator, validate_call
 
 
 class KubernetesResources(BaseModel):
@@ -28,21 +29,43 @@ class KubernetesSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    namespace: str = "default"
+    namespace: str = Field(default="default", min_length=1)
     image: str = Field(min_length=1)
     image_pull_policy: t.Literal["Always", "IfNotPresent", "Never"] = "IfNotPresent"
     # Administrator-only references to pre-existing image pull Secrets in the
     # target namespace.  Identity output and user options never reach this field.
-    image_pull_secrets: list[str] = Field(default_factory=list)
+    image_pull_secrets: list[t.Annotated[str, Field(min_length=1)]] = Field(
+        default_factory=list
+    )
 
-    # Deterministic resource names use this prefix plus a hash.
-    name_prefix: str = "gc-uep"
+    # ResourceKey.secret_name appends "-sec-" and a 32-character digest. A
+    # 26-character prefix keeps the whole RFC 1123 label within 63 characters.
+    name_prefix: str = Field(
+        default="gc-uep",
+        min_length=1,
+        max_length=26,
+        pattern=r"^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$",
+    )
 
     # Explicit writable locations.  All are backed by emptyDir volumes; the
     # container root filesystem remains read-only.
     home_path: str = "/home/poduser"
     work_path: str = "/work"
     tmp_path: str = "/tmp"
+
+    @model_validator(mode="after")
+    def validate_writable_paths(self) -> KubernetesSettings:
+        paths = []
+        for path in (self.home_path, self.work_path, self.tmp_path):
+            normalized = posixpath.normpath(path)
+            if normalized.startswith("/"):
+                normalized = "/" + normalized.lstrip("/")
+            paths.append(normalized)
+        if any(not path.startswith("/") or not path.strip("/") for path in paths):
+            raise ValueError("Writable paths must be absolute and must not be /")
+        if len(set(paths)) != len(paths):
+            raise ValueError("Writable paths must be distinct")
+        return self
 
     resources: KubernetesResources = Field(default_factory=KubernetesResources)
 

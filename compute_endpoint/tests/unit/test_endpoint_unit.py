@@ -19,12 +19,14 @@ from unittest import mock
 
 import pytest
 import yaml
+from cryptography.fernet import Fernet
 from globus_compute_endpoint.endpoint import endpoint
 from globus_compute_endpoint.endpoint.config import (
     CoreEndpointConfig,
     UserEndpointConfig,
 )
 from globus_compute_endpoint.endpoint.endpoint import Endpoint
+from globus_compute_endpoint.endpoint.utils import make_credential_provider
 from globus_compute_endpoint.engines import (
     ThreadPoolEngine,
 )
@@ -573,6 +575,46 @@ def test_endpoint_respects_port(mock_ep_data, port, mock_reg_info, ep_uuid):
 
     for (a, _), exp_url in zip(mock_upd.call_args_list, (tq_url, rq_url, hbq_url)):
         assert a == (exp_url, port)
+
+
+def test_start_endpoint_preserves_port_for_dynamic_credentials(
+    tmp_path, conf, mock_launch, mock_reg_info, ep_uuid
+):
+    key = Fernet.generate_key()
+    cred_path = tmp_path / "credentials.enc"
+
+    def write_credentials(credentials):
+        cred_path.write_bytes(Fernet(key).encrypt(json.dumps(credentials).encode()))
+
+    write_credentials(mock_reg_info)
+    conf.amqp_port = 5679
+    endpoint_dir = tmp_path / "endpoint"
+    endpoint_dir.mkdir()
+
+    Endpoint().start_endpoint(
+        endpoint_dir,
+        ep_uuid,
+        conf,
+        False,
+        make_credential_provider(None, key, cred_path=cred_path),
+        ep_info={},
+    )
+
+    dynamic_cred_fn = mock_launch.call_args.args[3]
+    refreshed_credentials = json.loads(json.dumps(mock_reg_info))
+    queue_names = ("task_queue_info", "result_queue_info", "heartbeat_queue_info")
+    for queue_name in queue_names:
+        refreshed_credentials["amqp_creds"][queue_name]["connection_url"] = (
+            "amqp://new-user:new-password@other.domain"
+        )
+    write_credentials(refreshed_credentials)
+
+    for _ in range(2):
+        reg_info = dynamic_cred_fn()["amqp_creds"]
+        for queue_name in queue_names:
+            assert reg_info[queue_name]["connection_url"] == (
+                "amqp://new-user:new-password@other.domain:5679"
+            )
 
 
 @pytest.mark.parametrize("mask", [0, 511] + random.sample(range(1, 511), 5))

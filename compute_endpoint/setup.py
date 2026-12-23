@@ -59,7 +59,7 @@ setup(
     install_requires=REQUIRES,
     extras_require={
         "test": TEST_REQUIRES,
-        "kubernetes": ["kubernetes"],
+        "kubernetes": ["kubernetes>=28"],
     },
     python_requires=">=3.10",
     classifiers=[

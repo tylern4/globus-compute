@@ -135,6 +135,65 @@ def test_config_rejects_non_list_image_pull_secrets():
 
 
 @pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"namespace": ""},
+        {"image_pull_secrets": [""]},
+        {"name_prefix": ""},
+        {"name_prefix": "a" * 27},
+        {"name_prefix": "Uppercase"},
+        {"name_prefix": "under_score"},
+        {"name_prefix": "-leading"},
+        {"name_prefix": "trailing-"},
+    ),
+)
+def test_config_rejects_invalid_kubernetes_names(kwargs):
+    with pytest.raises(ValidationError):
+        KubernetesSettings(image="img", **kwargs)
+
+
+def test_config_accepts_longest_resource_name_prefix():
+    settings = KubernetesSettings(image="img", name_prefix="a" * 26)
+    assert len(settings.name_prefix) == 26
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    (
+        {"home_path": "home/poduser"},
+        {"work_path": ""},
+        {"tmp_path": "/"},
+        {"tmp_path": "//"},
+        {"tmp_path": "///"},
+        {"tmp_path": "/./"},
+        {"tmp_path": "/home/.."},
+        {"home_path": "/shared", "work_path": "/shared"},
+        {"home_path": "/shared/", "work_path": "/shared"},
+        {"home_path": "//shared", "work_path": "/shared"},
+        {"home_path": "/shared/.", "work_path": "/shared"},
+        {"home_path": "/tmp/../shared", "work_path": "/shared"},
+        {"work_path": "/shared", "tmp_path": "/shared"},
+        {"home_path": "/shared", "tmp_path": "/shared"},
+    ),
+)
+def test_config_rejects_invalid_or_colliding_writable_paths(kwargs):
+    with pytest.raises(ValidationError):
+        KubernetesSettings(image="img", **kwargs)
+
+
+def test_config_accepts_distinct_normalized_writable_paths():
+    settings = KubernetesSettings(
+        image="img",
+        home_path="/home/poduser/",
+        work_path="/work/engine",
+        tmp_path="/scratch/../tmp",
+    )
+    assert settings.home_path == "/home/poduser/"
+    assert settings.work_path == "/work/engine"
+    assert settings.tmp_path == "/scratch/../tmp"
+
+
+@pytest.mark.parametrize(
     "field,value",
     (
         ("pod_start_timeout_s", 0),

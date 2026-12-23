@@ -1364,6 +1364,87 @@ def test_configure_posix_requires_multi_user_support_without_kubernetes_import(
     )
 
 
+def test_configure_kubernetes_defaults_multi_user_without_pyprctl(
+    mocker, run_line, gc_dir, ep_name
+):
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", False)
+    is_privileged = mocker.patch(
+        f"{_MOCK_BASE}is_privileged",
+        side_effect=AssertionError("Kubernetes configure must not call is_privileged"),
+    )
+    config_path = gc_dir / "k8s-config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "endpoint_manager": "kubernetes",
+                "kubernetes": {"image": "endpoint:latest"},
+            }
+        )
+    )
+    identity_mapping_path = gc_dir / "kubernetes-identity-mapping.json"
+    identity_mapping_path.write_text(
+        json.dumps(
+            {
+                "mappings": [
+                    {
+                        "globus_identity": str(uuid.uuid4()),
+                        "poduser": {"uid": 1000, "gid": 1000},
+                    }
+                ]
+            }
+        )
+    )
+
+    run_line(
+        [
+            "configure",
+            ep_name,
+            "--core-config",
+            str(config_path),
+            "--contact-email",
+            "admin@example.com",
+            "--id-mapping-config",
+            str(identity_mapping_path),
+        ]
+    )
+
+    is_privileged.assert_not_called()
+    configured = yaml.safe_load((gc_dir / ep_name / "config.yaml").read_text())
+    assert configured["endpoint_manager"] == "kubernetes"
+    assert configured["email"] == "admin@example.com"
+    assert pathlib.Path(configured["identity_mapping_config_path"]).exists()
+
+
+def test_configure_kubernetes_rejects_multi_user_false(
+    mocker, run_line, gc_dir, ep_name
+):
+    mocker.patch(f"{_MOCK_BASE}_has_multi_user", False)
+    config_path = gc_dir / "k8s-config.yaml"
+    config_path.write_text(
+        yaml.safe_dump(
+            {
+                "endpoint_manager": "kubernetes",
+                "kubernetes": {"image": "endpoint:latest"},
+            }
+        )
+    )
+
+    result = run_line(
+        [
+            "configure",
+            ep_name,
+            "--core-config",
+            str(config_path),
+            "--multi-user",
+            "false",
+        ],
+        assert_exit_code=1,
+    )
+
+    assert "Kubernetes endpoints require multi-user support" in result.stderr
+    assert not (gc_dir / ep_name).exists()
+
+
 def test_configure_ep_manager_config_deprecated(
     run_line, randomstring, mock_ep, gc_dir
 ):

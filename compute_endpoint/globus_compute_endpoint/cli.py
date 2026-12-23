@@ -499,7 +499,12 @@ def configure_endpoint(
     except ValueError as e:
         raise ClickException(str(e))
 
-    id_mapping = is_privileged() if multi_user is None else multi_user
+    if is_kubernetes:
+        if multi_user is False:
+            raise ClickException("Kubernetes endpoints require multi-user support")
+        id_mapping = True
+    else:
+        id_mapping = is_privileged() if multi_user is None else multi_user
 
     if id_mapping and not contact_email:
         raise ClickException(
